@@ -1,0 +1,94 @@
+using Application.Common.Interfaces;
+using Domain.Catalog;
+using FluentValidation;
+using MediatR;
+using Microsoft.EntityFrameworkCore;
+
+namespace Application.Catalog.Commands.UpdateCourse;
+
+public record UpdateCourseCommand(
+    Guid CourseId,
+    Guid InstructorId,
+    string? Title,
+    string? Subtitle,
+    string? Description,
+    Guid? CategoryId,
+    CourseLevel? Level,
+    decimal? Price,
+    decimal? DiscountPrice,
+    List<Guid>? SoftwareTagIds,
+    string? ThumbnailUrl,
+    string? PreviewVideoUrl
+) : IRequest<bool>;
+
+public class UpdateCourseCommandValidator : AbstractValidator<UpdateCourseCommand>
+{
+    public UpdateCourseCommandValidator()
+    {
+        RuleFor(x => x.CourseId).NotEmpty();
+        RuleFor(x => x.InstructorId).NotEmpty();
+        RuleFor(x => x.Title).MaximumLength(300).When(x => x.Title != null);
+        RuleFor(x => x.Subtitle).MaximumLength(500).When(x => x.Subtitle != null);
+        RuleFor(x => x.Price).GreaterThanOrEqualTo(0).When(x => x.Price.HasValue);
+        RuleFor(x => x.DiscountPrice).GreaterThanOrEqualTo(0).When(x => x.DiscountPrice.HasValue);
+    }
+}
+
+public class UpdateCourseCommandHandler(ICatalogDbContext dbContext)
+    : IRequestHandler<UpdateCourseCommand, bool>
+{
+    public async Task<bool> Handle(UpdateCourseCommand request, CancellationToken cancellationToken)
+    {
+        var course = await dbContext.Courses
+            .Include(c => c.SoftwareTags)
+            .FirstOrDefaultAsync(c => c.Id == request.CourseId, cancellationToken);
+
+        if (course == null)
+            throw new KeyNotFoundException($"Course '{request.CourseId}' not found.");
+
+        if (course.InstructorId != request.InstructorId)
+            throw new UnauthorizedAccessException("You are not authorized to edit this course.");
+
+        // Only update fields that are explicitly provided
+        if (request.Title != null) course.Title = request.Title;
+        if (request.Subtitle != null) course.Subtitle = request.Subtitle;
+        if (request.Description != null) course.Description = request.Description;
+        if (request.CategoryId.HasValue) course.CategoryId = request.CategoryId.Value;
+        if (request.Level.HasValue) course.Level = request.Level.Value;
+        if (request.Price.HasValue) course.Price = request.Price.Value;
+        if (request.DiscountPrice.HasValue) course.DiscountPrice = request.DiscountPrice.Value;
+        if (request.ThumbnailUrl != null) course.ThumbnailUrl = request.ThumbnailUrl;
+        if (request.PreviewVideoUrl != null) course.PreviewVideoUrl = request.PreviewVideoUrl;
+
+        // Update software tags if provided
+        if (request.SoftwareTagIds != null)
+        {
+            // Remove old tags
+            var oldTags = course.SoftwareTags.ToList();
+            foreach (var tag in oldTags)
+                dbContext.CourseSoftwareTags.Remove(tag);
+
+            // Add new tags
+            foreach (var tagId in request.SoftwareTagIds.Distinct())
+            {
+                course.SoftwareTags.Add(new CourseSoftwareTag
+                {
+                    CourseId = course.Id,
+                    SoftwareTagId = tagId
+                });
+            }
+        }
+
+        // Reset to draft if substantial edit on a published course
+        if (course.Status == Domain.Catalog.CourseStatus.Published &&
+            (request.Title != null || request.Description != null || request.Price.HasValue))
+        {
+            course.Status = Domain.Catalog.CourseStatus.Draft;
+        }
+
+        course.UpdatedAt = DateTime.UtcNow;
+        await dbContext.SaveChangesAsync(cancellationToken);
+
+        return true;
+    }
+}

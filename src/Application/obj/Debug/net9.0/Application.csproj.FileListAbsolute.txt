@@ -1,0 +1,15 @@
+d:\Project For Adham\src\Application\obj\Debug\net9.0\Application.csproj.AssemblyReference.cache
+d:\Project For Adham\src\Application\obj\Debug\net9.0\Application.GeneratedMSBuildEditorConfig.editorconfig
+d:\Project For Adham\src\Application\obj\Debug\net9.0\Application.AssemblyInfoInputs.cache
+d:\Project For Adham\src\Application\obj\Debug\net9.0\Application.AssemblyInfo.cs
+d:\Project For Adham\src\Application\obj\Debug\net9.0\Application.csproj.CoreCompileInputs.cache
+d:\Project For Adham\src\Application\bin\Debug\net9.0\Application.deps.json
+d:\Project For Adham\src\Application\bin\Debug\net9.0\Application.dll
+d:\Project For Adham\src\Application\bin\Debug\net9.0\Application.pdb
+d:\Project For Adham\src\Application\bin\Debug\net9.0\Domain.dll
+d:\Project For Adham\src\Application\bin\Debug\net9.0\Domain.pdb
+d:\Project For Adham\src\Application\obj\Debug\net9.0\Applicat.44B5EDA2.Up2Date
+d:\Project For Adham\src\Application\obj\Debug\net9.0\Application.dll
+d:\Project For Adham\src\Application\obj\Debug\net9.0\refint\Application.dll
+d:\Project For Adham\src\Application\obj\Debug\net9.0\Application.pdb
+d:\Project For Adham\src\Application\obj\Debug\net9.0\ref\Application.dll

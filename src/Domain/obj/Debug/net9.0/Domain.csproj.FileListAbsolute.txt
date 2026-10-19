@@ -1,0 +1,12 @@
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\Domain.GeneratedMSBuildEditorConfig.editorconfig
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\Domain.AssemblyInfoInputs.cache
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\Domain.AssemblyInfo.cs
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\Domain.csproj.CoreCompileInputs.cache
+d:\Project For Adham\src\Domain\bin\Debug\net9.0\Domain.deps.json
+d:\Project For Adham\src\Domain\bin\Debug\net9.0\Domain.dll
+d:\Project For Adham\src\Domain\bin\Debug\net9.0\Domain.pdb
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\Domain.csproj.AssemblyReference.cache
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\Domain.dll
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\refint\Domain.dll
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\Domain.pdb
+d:\Project For Adham\src\Domain\obj\Debug\net9.0\ref\Domain.dll

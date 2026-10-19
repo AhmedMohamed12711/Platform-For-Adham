@@ -1,0 +1,214 @@
+using System.Diagnostics;
+using System.Threading.RateLimiting;
+using Api.Health;
+using Api.Middleware;
+using Api.Security;
+using Api.Services;
+using Application;
+using Application.Common.Interfaces;
+using Hangfire;
+using Hangfire.SqlServer;
+using Infrastructure;
+using Infrastructure.BackgroundJobs;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.OpenApi.Models;
+using Serilog;
+
+Log.Logger = new LoggerConfiguration()
+    .WriteTo.Console()
+    .CreateBootstrapLogger();
+
+try
+{
+    var builder = WebApplication.CreateBuilder(args);
+
+    builder.Host.UseSerilog((context, services, configuration) => configuration
+        .ReadFrom.Configuration(context.Configuration)
+        .ReadFrom.Services(services)
+        .Enrich.FromLogContext()
+        .Enrich.WithProperty("Application", "ThreeDPlatform.Api")
+        .WriteTo.Console()
+        .WriteTo.File("logs/api-.log", rollingInterval: RollingInterval.Day));
+
+    builder.Services.AddControllers();
+
+    if (builder.Environment.IsDevelopment())
+    {
+        builder.Services.AddEndpointsApiExplorer();
+        builder.Services.AddSwaggerGen(options =>
+        {
+            options.SwaggerDoc("v1", new OpenApiInfo
+            {
+                Title = "3D Learning Platform API",
+                Version = "v1",
+                Description = "API for 3D & Architecture Visualization Online Learning Platform"
+            });
+
+            options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+            {
+                Name = "Authorization",
+                Type = SecuritySchemeType.Http,
+                Scheme = "Bearer",
+                BearerFormat = "JWT",
+                In = ParameterLocation.Header,
+                Description = "Enter JWT token in format: Bearer {your token}"
+            });
+
+            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            {
+                {
+                    new OpenApiSecurityScheme
+                    {
+                        Reference = new OpenApiReference
+                        {
+                            Type = ReferenceType.SecurityScheme,
+                            Id = "Bearer"
+                        }
+                    },
+                    Array.Empty<string>()
+                }
+            });
+        });
+    }
+
+    builder.Services.AddHttpContextAccessor();
+    builder.Services.AddScoped<ICurrentUserService, CurrentUserService>();
+
+    builder.Services.AddApplicationServices();
+    builder.Services.AddInfrastructureServices(builder.Configuration);
+
+    var jwtSecret = builder.Configuration["JwtSettings:Secret"];
+    if (string.IsNullOrWhiteSpace(jwtSecret))
+        throw new InvalidOperationException(
+            "FATAL: JwtSettings:Secret is not configured. Set it via environment variables, user-secrets, or appsettings.Development.json. Never commit secrets to source control.");
+
+    var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException("ConnectionStrings:DefaultConnection is required.");
+    }
+
+    builder.Services.AddHangfire(config => config
+        .SetDataCompatibilityLevel(CompatibilityLevel.Version_180)
+        .UseSimpleAssemblyNameTypeSerializer()
+        .UseRecommendedSerializerSettings()
+        .UseSqlServerStorage(connectionString, new SqlServerStorageOptions
+        {
+            PrepareSchemaIfNecessary = true,
+            SlidingInvisibilityTimeout = TimeSpan.FromMinutes(5),
+            QueuePollInterval = TimeSpan.FromSeconds(15)
+        }));
+    builder.Services.AddHangfireServer();
+
+    builder.Services.AddHealthChecks()
+        .AddCheck<DatabaseHealthCheck>("database");
+
+    builder.Services.AddRateLimiter(options =>
+    {
+        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+        options.AddFixedWindowLimiter("OtpLimiter", opt =>
+        {
+            opt.Window = TimeSpan.FromMinutes(1);
+            opt.PermitLimit = 3;
+            opt.QueueLimit = 0;
+        });
+    });
+
+    builder.Services.AddCors(options =>
+    {
+        options.AddPolicy("ConfiguredCors", policy =>
+        {
+            var allowedOrigins = builder.Configuration
+                .GetSection("Cors:AllowedOrigins")
+                .Get<string[]>() ?? [];
+
+            var allowAnyOrigin = allowedOrigins.Length == 0 ||
+                                 allowedOrigins.Contains("*", StringComparer.Ordinal);
+
+            if (allowAnyOrigin)
+            {
+                if (!builder.Environment.IsDevelopment())
+                {
+                    throw new InvalidOperationException("Cors:AllowedOrigins must be configured outside Development.");
+                }
+
+                policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
+                return;
+            }
+
+            policy.WithOrigins(allowedOrigins)
+                .AllowAnyHeader()
+                .AllowAnyMethod();
+        });
+    });
+
+    var app = builder.Build();
+
+    await Infrastructure.DependencyInjection.SeedDatabaseAsync(app.Services);
+
+    var recurringJobs = app.Services.GetRequiredService<IRecurringJobManager>();
+    recurringJobs.AddOrUpdate<CertificateIssuingJob>(
+        "certificate-issuing",
+        job => job.IssueEligibleCertificatesAsync(),
+        Cron.Hourly);
+
+    recurringJobs.AddOrUpdate<CertificateIssuingJob>(
+        "pending-order-expiry",
+        job => job.CancelExpiredPendingOrdersAsync(),
+        "*/5 * * * *");
+
+    app.UseMiddleware<ExceptionHandlingMiddleware>();
+
+    app.UseSerilogRequestLogging(options =>
+    {
+        options.EnrichDiagnosticContext = (diagnosticContext, httpContext) =>
+        {
+            diagnosticContext.Set("TraceId", Activity.Current?.TraceId.ToString() ?? httpContext.TraceIdentifier);
+            diagnosticContext.Set("RequestHost", httpContext.Request.Host.Value);
+            diagnosticContext.Set("RequestScheme", httpContext.Request.Scheme);
+        };
+    });
+
+    if (app.Environment.IsDevelopment())
+    {
+        app.UseSwagger();
+        app.UseSwaggerUI(c =>
+        {
+            c.SwaggerEndpoint("/swagger/v1/swagger.json", "3D Learning Platform API v1");
+            c.RoutePrefix = "swagger";
+        });
+    }
+
+    app.UseHttpsRedirection();
+
+    app.UseCors("ConfiguredCors");
+    app.UseRateLimiter();
+
+    app.UseAuthentication();
+    app.UseAuthorization();
+
+    app.UseHangfireDashboard("/hangfire", new DashboardOptions
+    {
+        Authorization = [new AdminOnlyHangfireAuthorizationFilter()]
+    });
+
+    app.MapHealthChecks("/health");
+    app.MapControllers();
+
+    app.Run();
+}
+catch (Exception ex) when (ex.GetType().Name == "HostAbortedException")
+{
+    throw;
+}
+catch (Exception ex)
+{
+    Log.Fatal(ex, "API host terminated unexpectedly.");
+    throw;
+}
+finally
+{
+    Log.CloseAndFlush();
+}
+
+public partial class Program { }

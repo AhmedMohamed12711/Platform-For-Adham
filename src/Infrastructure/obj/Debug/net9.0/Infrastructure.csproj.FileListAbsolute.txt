@@ -1,0 +1,17 @@
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\Infrastructure.csproj.AssemblyReference.cache
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\Infrastructure.GeneratedMSBuildEditorConfig.editorconfig
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\Infrastructure.AssemblyInfoInputs.cache
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\Infrastructure.AssemblyInfo.cs
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\Infrastructure.csproj.CoreCompileInputs.cache
+d:\Project For Adham\src\Infrastructure\bin\Debug\net9.0\Infrastructure.deps.json
+d:\Project For Adham\src\Infrastructure\bin\Debug\net9.0\Infrastructure.dll
+d:\Project For Adham\src\Infrastructure\bin\Debug\net9.0\Infrastructure.pdb
+d:\Project For Adham\src\Infrastructure\bin\Debug\net9.0\Application.dll
+d:\Project For Adham\src\Infrastructure\bin\Debug\net9.0\Domain.dll
+d:\Project For Adham\src\Infrastructure\bin\Debug\net9.0\Application.pdb
+d:\Project For Adham\src\Infrastructure\bin\Debug\net9.0\Domain.pdb
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\Infrastr.15EFFBFE.Up2Date
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\Infrastructure.dll
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\refint\Infrastructure.dll
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\Infrastructure.pdb
+d:\Project For Adham\src\Infrastructure\obj\Debug\net9.0\ref\Infrastructure.dll

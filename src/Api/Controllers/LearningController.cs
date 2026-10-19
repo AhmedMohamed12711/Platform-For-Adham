@@ -1,0 +1,139 @@
+using System.Security.Claims;
+using Application.Learning.Commands.Certificates;
+using Application.Learning.Commands.Downloads;
+using Application.Learning.Commands.Progress;
+using Application.Learning.Queries.Playback;
+using Application.Learning.Queries.Progress;
+using MediatR;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Api.Controllers;
+
+[ApiController]
+[Route("api/progress")]
+public class LearningController(ISender mediator) : ControllerBase
+{
+    private Guid GetUserId()
+    {
+        var claim = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        return claim != null ? Guid.Parse(claim) : Guid.Empty;
+    }
+
+    public record RecordProgressRequest(Guid CourseId, Guid LessonId, int WatchedSeconds, bool MarkAsCompleted = false);
+    public record IssueCertRequest(Guid CourseId);
+
+    /// <summary>
+    /// Record lesson watching heartbeat / completion progress.
+    /// </summary>
+    [HttpPost]
+    [Authorize]
+    public async Task<IActionResult> RecordProgress([FromBody] RecordProgressRequest request)
+    {
+        var studentId = GetUserId();
+        var command = new RecordLessonProgressCommand(
+            studentId,
+            request.CourseId,
+            request.LessonId,
+            request.WatchedSeconds,
+            request.MarkAsCompleted
+        );
+
+        var result = await mediator.Send(command);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Get student's overall progress for a course.
+    /// </summary>
+    [HttpGet("{courseId:guid}")]
+    [Authorize]
+    public async Task<IActionResult> GetCourseProgress(Guid courseId)
+    {
+        var studentId = GetUserId();
+        var query = new GetCourseProgressQuery(studentId, courseId);
+        var result = await mediator.Send(query);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Get secure signed video playback URL for a course lesson.
+    /// The storage key is resolved server-side from the Catalog lesson — never accepted from the client.
+    /// </summary>
+    [HttpGet("{courseId:guid}/lessons/{lessonId:guid}/play")]
+    [Authorize]
+    public async Task<IActionResult> GetPlaybackUrl(
+        Guid courseId,
+        Guid lessonId)
+    {
+        var studentId = GetUserId();
+        var query = new GetLessonPlaybackUrlQuery(studentId, courseId, lessonId);
+        var result = await mediator.Send(query);
+        return Ok(result);
+    }
+
+    public record GenerateTokenRequest(Guid CourseId, Guid LessonId, Guid AssetId);
+
+    /// <summary>
+    /// Generate a single-use, time-limited secure download token for a lesson asset.
+    /// The storage key is resolved server-side from the Catalog asset — never accepted from the client.
+    /// </summary>
+    [HttpPost("download-token")]
+    [Authorize]
+    public async Task<IActionResult> GenerateDownloadToken([FromBody] GenerateTokenRequest request)
+    {
+        var userId = GetUserId();
+        var command = new GenerateDownloadTokenCommand(userId, request.CourseId, request.LessonId, request.AssetId);
+        var result = await mediator.Send(command);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Download asset resource using a valid download token.
+    /// </summary>
+    [HttpGet("download/{tokenId:guid}")]
+    [AllowAnonymous]
+    public async Task<IActionResult> DownloadFile(Guid tokenId)
+    {
+        var query = new ValidateDownloadTokenQuery(tokenId);
+        var result = await mediator.Send(query);
+
+        if (!result.IsValid || string.IsNullOrEmpty(result.SignedUrl))
+        {
+            return BadRequest(new { Message = "Download token is invalid or has expired." });
+        }
+
+        // Redirect to signed storage URL (S3 / R2 / CDN)
+        return Redirect(result.SignedUrl);
+    }
+
+    /// <summary>
+    /// Issue course completion certificate for student.
+    /// </summary>
+    [HttpPost("{courseId:guid}/certificate")]
+    [Authorize]
+    public async Task<IActionResult> IssueCertificate(Guid courseId)
+    {
+        var studentId = GetUserId();
+        var studentName = User.FindFirstValue("name") ?? User.FindFirstValue(ClaimTypes.Email) ?? "Student";
+        var result = await mediator.Send(new IssueCertificateCommand(studentId, courseId, studentName));
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Public verification endpoint for course completion certificates.
+    /// </summary>
+    [HttpGet("/api/certificates/{code}/verify")]
+    [AllowAnonymous]
+    public async Task<IActionResult> VerifyCertificate(string code)
+    {
+        var result = await mediator.Send(new VerifyCertificateQuery(code));
+
+        if (result == null || !result.IsValid)
+        {
+            return NotFound(new { Message = "Certificate verification failed. Invalid code." });
+        }
+
+        return Ok(result);
+    }
+}
