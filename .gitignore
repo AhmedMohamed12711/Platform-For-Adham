@@ -1,0 +1,9 @@
+.vs/
+**/bin/
+**/obj/
+**/logs/
+*.user
+*.publishSettings
+*.pubxml.user
+src/Api/Properties/PublishProfiles/
+src/Api/appsettings.Production.json

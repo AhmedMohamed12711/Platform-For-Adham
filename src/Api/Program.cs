@@ -32,44 +32,41 @@ try
 
     builder.Services.AddControllers();
 
-    if (builder.Environment.IsDevelopment())
+    builder.Services.AddEndpointsApiExplorer();
+    builder.Services.AddSwaggerGen(options =>
     {
-        builder.Services.AddEndpointsApiExplorer();
-        builder.Services.AddSwaggerGen(options =>
+        options.SwaggerDoc("v1", new OpenApiInfo
         {
-            options.SwaggerDoc("v1", new OpenApiInfo
-            {
-                Title = "3D Learning Platform API",
-                Version = "v1",
-                Description = "API for 3D & Architecture Visualization Online Learning Platform"
-            });
-
-            options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
-            {
-                Name = "Authorization",
-                Type = SecuritySchemeType.Http,
-                Scheme = "Bearer",
-                BearerFormat = "JWT",
-                In = ParameterLocation.Header,
-                Description = "Enter JWT token in format: Bearer {your token}"
-            });
-
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
-            {
-                {
-                    new OpenApiSecurityScheme
-                    {
-                        Reference = new OpenApiReference
-                        {
-                            Type = ReferenceType.SecurityScheme,
-                            Id = "Bearer"
-                        }
-                    },
-                    Array.Empty<string>()
-                }
-            });
+            Title = "3D Learning Platform API",
+            Version = "v1",
+            Description = "API for 3D & Architecture Visualization Online Learning Platform"
         });
-    }
+
+        options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+        {
+            Name = "Authorization",
+            Type = SecuritySchemeType.Http,
+            Scheme = "Bearer",
+            BearerFormat = "JWT",
+            In = ParameterLocation.Header,
+            Description = "Enter JWT token in format: Bearer {your token}"
+        });
+
+        options.AddSecurityRequirement(new OpenApiSecurityRequirement
+        {
+            {
+                new OpenApiSecurityScheme
+                {
+                    Reference = new OpenApiReference
+                    {
+                        Type = ReferenceType.SecurityScheme,
+                        Id = "Bearer"
+                    }
+                },
+                Array.Empty<string>()
+            }
+        });
+    });
 
     builder.Services.AddHttpContextAccessor();
     builder.Services.AddScoped<ICurrentUserService, CurrentUserService>();
@@ -169,15 +166,12 @@ try
         };
     });
 
-    if (app.Environment.IsDevelopment())
+    app.UseSwagger();
+    app.UseSwaggerUI(c =>
     {
-        app.UseSwagger();
-        app.UseSwaggerUI(c =>
-        {
-            c.SwaggerEndpoint("/swagger/v1/swagger.json", "3D Learning Platform API v1");
-            c.RoutePrefix = "swagger";
-        });
-    }
+        c.SwaggerEndpoint("/swagger/v1/swagger.json", "3D Learning Platform API v1");
+        c.RoutePrefix = "swagger";
+    });
 
     app.UseHttpsRedirection();
 
@@ -191,6 +185,13 @@ try
     {
         Authorization = [new AdminOnlyHangfireAuthorizationFilter()]
     });
+
+    app.MapGet("/", () => Results.Ok(new
+    {
+        service = "3D Learning Platform API",
+        status = "running",
+        health = "/health"
+    }));
 
     app.MapHealthChecks("/health");
     app.MapControllers();

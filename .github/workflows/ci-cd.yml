@@ -1,0 +1,139 @@
+name: CI and Production Deploy
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Restore
+        run: dotnet restore ThreeDPlatform.sln
+
+      - name: Build
+        run: dotnet build ThreeDPlatform.sln --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test ThreeDPlatform.sln --configuration Release --no-build --logger "trx;LogFileName=tests.trx" --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults
+          if-no-files-found: ignore
+
+  deploy:
+    name: Deploy to Monostar
+    needs: test
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: windows-2022
+    environment: production
+    env:
+      MONOSTAR_PUBLISH_HOST: ${{ secrets.MONOSTAR_PUBLISH_HOST }}
+      MONOSTAR_SITE_NAME: ${{ secrets.MONOSTAR_SITE_NAME }}
+      MONOSTAR_USERNAME: ${{ secrets.MONOSTAR_USERNAME }}
+      MONOSTAR_PASSWORD: ${{ secrets.MONOSTAR_PASSWORD }}
+      MONOSTAR_CONNECTION_STRING: ${{ secrets.MONOSTAR_CONNECTION_STRING }}
+      JWT_SECRET: ${{ secrets.JWT_SECRET }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Install Web Deploy
+        shell: pwsh
+        run: choco install webdeploy -y --no-progress
+
+      - name: Publish API
+        shell: pwsh
+        run: dotnet publish src/Api/Api.csproj --configuration Release --output "$env:RUNNER_TEMP\publish"
+
+      - name: Configure production secrets
+        shell: pwsh
+        run: |
+          $required = @(
+            'MONOSTAR_PUBLISH_HOST',
+            'MONOSTAR_SITE_NAME',
+            'MONOSTAR_USERNAME',
+            'MONOSTAR_PASSWORD',
+            'MONOSTAR_CONNECTION_STRING',
+            'JWT_SECRET'
+          )
+
+          foreach ($name in $required) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing required GitHub secret: $name"
+            }
+          }
+
+          $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
+          $productionSettings = @{
+            ConnectionStrings = @{
+              DefaultConnection = $env:MONOSTAR_CONNECTION_STRING
+            }
+          } | ConvertTo-Json -Depth 4
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path $publishDirectory 'appsettings.Production.json'),
+            $productionSettings,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $webConfigPath = Join-Path $publishDirectory 'web.config'
+          $webConfig = [System.IO.File]::ReadAllText($webConfigPath)
+          if (-not $webConfig.Contains('__JWT_SECRET__')) {
+            throw 'JWT placeholder was not found in web.config.'
+          }
+
+          $escapedJwtSecret = [System.Security.SecurityElement]::Escape($env:JWT_SECRET)
+          [System.IO.File]::WriteAllText(
+            $webConfigPath,
+            $webConfig.Replace('__JWT_SECRET__', $escapedJwtSecret),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Deploy
+        shell: pwsh
+        run: |
+          $msDeploy = 'C:\Program Files\IIS\Microsoft Web Deploy V3\msdeploy.exe'
+          if (-not (Test-Path $msDeploy)) {
+            throw 'Web Deploy installation was not found.'
+          }
+
+          $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
+          $serviceUrl = 'https://{0}:8172/msdeploy.axd?site={1}' -f $env:MONOSTAR_PUBLISH_HOST, $env:MONOSTAR_SITE_NAME
+          $source = "-source:contentPath=$publishDirectory"
+          $destination = "-dest:contentPath=$env:MONOSTAR_SITE_NAME,computerName=$serviceUrl,userName=$env:MONOSTAR_USERNAME,password=$env:MONOSTAR_PASSWORD,authType=Basic"
+
+          & $msDeploy -verb:sync $source $destination -enableRule:AppOffline
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
