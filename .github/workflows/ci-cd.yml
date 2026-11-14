@@ -176,3 +176,29 @@ jobs:
           if ($process.ExitCode -ne 0) {
             exit $process.ExitCode
           }
+
+      - name: Verify production health
+        shell: pwsh
+        run: |
+          $healthUrl = "http://platformofcourses.runasp.net/health"
+          $lastError = $null
+
+          for ($attempt = 1; $attempt -le 12; $attempt++) {
+            try {
+              $response = Invoke-WebRequest -Uri $healthUrl -TimeoutSec 20 -SkipHttpErrorCheck
+              if ($response.StatusCode -eq 200) {
+                Write-Host "Production health check passed on attempt $attempt."
+                exit 0
+              }
+
+              $lastError = "HTTP $($response.StatusCode): $($response.Content)"
+            }
+            catch {
+              $lastError = $_.Exception.Message
+            }
+
+            Write-Host "Health check attempt $attempt failed: $lastError"
+            Start-Sleep -Seconds 10
+          }
+
+          throw "Production health check failed after deployment: $lastError"
