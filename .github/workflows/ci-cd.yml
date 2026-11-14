@@ -144,15 +144,19 @@ jobs:
           }
 
           $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
-          $serviceUrl = 'https://{0}:8172/msdeploy.axd?site={1}' -f $env:MONOSTAR_PUBLISH_HOST, $env:MONOSTAR_SITE_NAME
-          $source = "-source:contentPath=$publishDirectory"
-          $destination = "-dest:contentPath=$env:MONOSTAR_SITE_NAME,computerName=$serviceUrl,userName=$env:MONOSTAR_USERNAME,password=$env:MONOSTAR_PASSWORD,authType=Basic"
+          $serviceUrl = "https://$($env:MONOSTAR_PUBLISH_HOST):8172/msdeploy.axd?site=$($env:MONOSTAR_SITE_NAME)"
+          $source = "-source:contentPath='$publishDirectory'"
+          $destination = "-dest:contentPath='$($env:MONOSTAR_SITE_NAME)',computerName='$serviceUrl',userName='$($env:MONOSTAR_USERNAME)',password='$($env:MONOSTAR_PASSWORD)',authType=Basic"
 
-          # msdeploy.exe uses the legacy Windows command-line parser. PowerShell 7's
-          # standard argument passing preserves outer quotes, which makes msdeploy
-          # reject the destination argument as it no longer begins with '-'.
-          $PSNativeCommandArgumentPassing = 'Legacy'
-          & $msDeploy -verb:sync $source $destination -enableRule:AppOffline
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
+          $argList = @(
+            "-verb:sync",
+            $source,
+            $destination,
+            "-enableRule:AppOffline",
+            "-allowUntrusted"
+          )
+
+          $process = Start-Process -FilePath $msDeploy -ArgumentList $argList -NoNewWindow -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            exit $process.ExitCode
           }
