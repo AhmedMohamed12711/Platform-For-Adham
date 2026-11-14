@@ -146,7 +146,7 @@ jobs:
           $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
           $serviceUrl = "https://$($env:MONOSTAR_PUBLISH_HOST):8172/msdeploy.axd?site=$($env:MONOSTAR_SITE_NAME)"
           $source = "-source:contentPath='$publishDirectory'"
-          $destination = "-dest:contentPath='$($env:MONOSTAR_SITE_NAME)',computerName='$serviceUrl',userName='$($env:MONOSTAR_USERNAME)',password='$($env:MONOSTAR_PASSWORD)',authType=Basic"
+          $destination = "-dest:contentPath=$($env:MONOSTAR_SITE_NAME),computerName=$serviceUrl,userName=$($env:MONOSTAR_USERNAME),password=$($env:MONOSTAR_PASSWORD),authType=Basic"
 
           $argList = @(
             "-verb:sync",
