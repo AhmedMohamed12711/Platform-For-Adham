@@ -102,6 +102,10 @@ jobs:
           }
 
           $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
+          $logsDirectory = Join-Path $publishDirectory 'logs'
+          if (-not (Test-Path $logsDirectory)) {
+            New-Item -ItemType Directory -Path $logsDirectory -Force | Out-Null
+          }
           $productionSettings = @{
             ConnectionStrings = @{
               DefaultConnection = $env:MONOSTAR_CONNECTION_STRING
@@ -144,6 +148,10 @@ jobs:
           }
 
           $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
+          $logsDirectory = Join-Path $publishDirectory 'logs'
+          if (-not (Test-Path $logsDirectory)) {
+            New-Item -ItemType Directory -Path $logsDirectory -Force | Out-Null
+          }
           $serviceUrl = "https://$($env:MONOSTAR_PUBLISH_HOST):8172/msdeploy.axd?site=$($env:MONOSTAR_SITE_NAME)"
           $source = "-source:contentPath='$publishDirectory'"
           $destination = "-dest:contentPath=$($env:MONOSTAR_SITE_NAME),computerName=$serviceUrl,userName=$($env:MONOSTAR_USERNAME),password=$($env:MONOSTAR_PASSWORD),authType=Basic"
