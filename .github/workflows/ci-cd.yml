@@ -110,8 +110,16 @@ jobs:
             ConnectionStrings = @{
               DefaultConnection = $env:MONOSTAR_CONNECTION_STRING
             }
+            Cors = @{
+              AllowedOrigins = @(
+                "https://platformofcourses.runasp.net",
+                "http://platformofcourses.runasp.net",
+                "https://site100170.siteasp.net",
+                "http://site100170.siteasp.net"
+              )
+            }
             EmailSettings = @{
-              SmtpServer = $env:SMTP_SERVER
+              SmtpServer = $(if ([string]::IsNullOrWhiteSpace($env:SMTP_SERVER)) { 'smtp.gmail.com' } else { $env:SMTP_SERVER })
               Port = 587
               SenderEmail = $env:SMTP_SENDER_EMAIL
               SenderName = $(if ([string]::IsNullOrWhiteSpace($env:SMTP_SENDER_NAME)) { '3D Learning Platform' } else { $env:SMTP_SENDER_NAME })

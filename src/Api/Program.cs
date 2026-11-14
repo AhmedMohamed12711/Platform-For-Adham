@@ -20,7 +20,17 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
-    var builder = WebApplication.CreateBuilder(args);
+    var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+    {
+        Args = args,
+        ContentRootPath = AppContext.BaseDirectory
+    });
+
+    var logsPath = Path.Combine(AppContext.BaseDirectory, "logs");
+    if (!Directory.Exists(logsPath))
+    {
+        Directory.CreateDirectory(logsPath);
+    }
 
     builder.Host.UseSerilog((context, services, configuration) => configuration
         .ReadFrom.Configuration(context.Configuration)
@@ -28,7 +38,7 @@ try
         .Enrich.FromLogContext()
         .Enrich.WithProperty("Application", "ThreeDPlatform.Api")
         .WriteTo.Console()
-        .WriteTo.File("logs/api-.log", rollingInterval: RollingInterval.Day));
+        .WriteTo.File(Path.Combine(logsPath, "api-.log"), rollingInterval: RollingInterval.Day));
 
     builder.Services.AddControllers();
 
@@ -119,23 +129,24 @@ try
                 .GetSection("Cors:AllowedOrigins")
                 .Get<string[]>() ?? [];
 
-            var allowAnyOrigin = allowedOrigins.Length == 0 ||
-                                 allowedOrigins.Contains("*", StringComparer.Ordinal);
+            var cleanOrigins = allowedOrigins
+                .Where(o => !string.IsNullOrWhiteSpace(o) && o != "*")
+                .ToArray();
 
-            if (allowAnyOrigin)
+            if (cleanOrigins.Length > 0)
             {
-                if (!builder.Environment.IsDevelopment())
-                {
-                    throw new InvalidOperationException("Cors:AllowedOrigins must be configured outside Development.");
-                }
-
-                policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
-                return;
+                policy.WithOrigins(cleanOrigins)
+                    .AllowAnyHeader()
+                    .AllowAnyMethod()
+                    .AllowCredentials();
             }
-
-            policy.WithOrigins(allowedOrigins)
-                .AllowAnyHeader()
-                .AllowAnyMethod();
+            else
+            {
+                policy.SetIsOriginAllowed(_ => true)
+                    .AllowAnyHeader()
+                    .AllowAnyMethod()
+                    .AllowCredentials();
+            }
         });
     });
 
