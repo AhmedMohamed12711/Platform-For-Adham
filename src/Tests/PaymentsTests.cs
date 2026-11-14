@@ -647,6 +647,87 @@ public class PaymentsTests
         Assert.NotNull(order.Payments.Single().ProcessedAt);
     }
 
+    [Fact]
+    public async Task RefundOrder_ShouldRevokeEnrollment_AndDecrementCatalogEnrolledCount()
+    {
+        var sp = BuildServiceProvider(nameof(RefundOrder_ShouldRevokeEnrollment_AndDecrementCatalogEnrolledCount));
+        await SeedCatalogCourses(sp, (Course1, "Unreal Engine ArchViz", "unreal-archviz", 1200m, null));
+
+        var orderId = Guid.NewGuid();
+
+        using (var scope = sp.CreateScope())
+        {
+            var pDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
+            var lDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
+            var cDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+
+            // Setup enrolled count = 1
+            var course = await cDb.Courses.FirstAsync(c => c.Id == Course1);
+            course.EnrolledStudentsCount = 1;
+
+            // Setup paid order
+            var order = new Order
+            {
+                Id = orderId,
+                StudentId = Student1,
+                Status = OrderStatus.Paid,
+                TotalBeforeDiscount = 1200,
+                TotalAfterCoupon = 1200
+            };
+            order.Items.Add(new OrderItem { CourseId = Course1, CourseTitle = "Unreal Engine ArchViz", UnitPrice = 1200 });
+            order.Payments.Add(new Payment
+            {
+                Gateway = PaymentGateway.InstaPay,
+                Amount = 1200,
+                Status = PaymentStatus.Succeeded,
+                GatewayRef = "MOCK-REFUND-1"
+            });
+            pDb.Orders.Add(order);
+
+            // Setup enrollment
+            lDb.Enrollments.Add(new Domain.Learning.Enrollment
+            {
+                StudentId = Student1,
+                CourseId = Course1,
+                CourseTitle = "Unreal Engine ArchViz",
+                OrderId = orderId
+            });
+
+            await pDb.SaveChangesAsync();
+            await lDb.SaveChangesAsync();
+            await cDb.SaveChangesAsync();
+        }
+
+        using (var scope = sp.CreateScope())
+        {
+            var pDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
+            var lDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
+            var cDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+            var gateway = scope.ServiceProvider.GetRequiredService<IPaymentGateway>();
+
+            var handler = new Application.Payments.Commands.Refund.RefundOrderCommandHandler(pDb, lDb, gateway, cDb);
+            var result = await handler.Handle(new Application.Payments.Commands.Refund.RefundOrderCommand(orderId, "Customer request"), CancellationToken.None);
+
+            Assert.True(result.Succeeded);
+        }
+
+        using (var scope = sp.CreateScope())
+        {
+            var pDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
+            var lDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
+            var cDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+
+            var order = await pDb.Orders.FirstAsync(o => o.Id == orderId);
+            Assert.Equal(OrderStatus.Refunded, order.Status);
+
+            var enrollment = await lDb.Enrollments.FirstAsync(e => e.StudentId == Student1 && e.CourseId == Course1);
+            Assert.True(enrollment.IsRevoked);
+
+            var course = await cDb.Courses.FirstAsync(c => c.Id == Course1);
+            Assert.Equal(0, course.EnrolledStudentsCount);
+        }
+    }
+
     private sealed class StaticPaymentGateway(WebhookVerificationResult verificationResult) : IPaymentGateway
     {
         public PaymentGateway GatewayType => PaymentGateway.Paymob;

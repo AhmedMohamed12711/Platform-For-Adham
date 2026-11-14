@@ -174,6 +174,7 @@ try
     });
 
     app.UseHttpsRedirection();
+    app.UseStaticFiles();
 
     app.UseCors("ConfiguredCors");
     app.UseRateLimiter();

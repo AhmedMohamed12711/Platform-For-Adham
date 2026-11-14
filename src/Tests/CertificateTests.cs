@@ -80,6 +80,15 @@ public class CertificateTests
             Assert.True(verification.IsValid);
             Assert.Equal("Ahmed Mohamed", verification.StudentName);
             Assert.Equal("3D ArchViz Masterclass", verification.CourseTitle);
+
+            // Test PDF Generation
+            var pdfGenerator = new Infrastructure.Certificates.QuestPdfCertificateGenerator();
+            var pdfHandler = new GetCertificatePdfQueryHandler(lDb, pdfGenerator);
+            var pdfResult = await pdfHandler.Handle(new GetCertificatePdfQuery(existingCert.VerificationCode), CancellationToken.None);
+
+            Assert.NotNull(pdfResult);
+            Assert.NotEmpty(pdfResult.PdfBytes);
+            Assert.Contains(existingCert.VerificationCode, pdfResult.FileName);
         }
     }
 

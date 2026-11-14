@@ -3,6 +3,7 @@ using Domain.Payments;
 using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Application.Payments.Commands.Refund;
 
@@ -27,7 +28,8 @@ public class RefundOrderCommandValidator : AbstractValidator<RefundOrderCommand>
 public class RefundOrderCommandHandler(
     IPaymentsDbContext paymentsDb,
     ILearningDbContext learningDb,
-    IPaymentGateway paymentGateway)
+    IPaymentGateway paymentGateway,
+    ICatalogDbContext? catalogDb = null)
     : IRequestHandler<RefundOrderCommand, RefundOrderResult>
 {
     public async Task<RefundOrderResult> Handle(RefundOrderCommand request, CancellationToken cancellationToken)
@@ -72,8 +74,56 @@ public class RefundOrderCommandHandler(
             enrollment.IsRevoked = true;
         }
 
-        await paymentsDb.SaveChangesAsync(cancellationToken);
-        await learningDb.SaveChangesAsync(cancellationToken);
+        // Decrement course enrolled counters in catalog
+        if (catalogDb != null)
+        {
+            var courses = await catalogDb.Courses
+                .Where(c => courseIds.Contains(c.Id))
+                .ToListAsync(cancellationToken);
+
+            foreach (var course in courses)
+            {
+                if (course.EnrolledStudentsCount > 0)
+                    course.EnrolledStudentsCount--;
+            }
+        }
+
+        // Shared transaction commit
+        var paymentsDatabase = paymentsDb.Database;
+        if (paymentsDatabase.IsRelational() && paymentsDatabase.CurrentTransaction is null)
+        {
+            await using var dbTx = await paymentsDatabase.BeginTransactionAsync(cancellationToken);
+            try
+            {
+                var sharedConnection = paymentsDatabase.GetDbConnection();
+                learningDb.Database.SetDbConnection(sharedConnection);
+                if (catalogDb != null)
+                {
+                    catalogDb.Database.SetDbConnection(sharedConnection);
+                    await catalogDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
+                }
+                await learningDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
+
+                await paymentsDb.SaveChangesAsync(cancellationToken);
+                await learningDb.SaveChangesAsync(cancellationToken);
+                if (catalogDb != null)
+                    await catalogDb.SaveChangesAsync(cancellationToken);
+
+                await dbTx.CommitAsync(cancellationToken);
+            }
+            catch
+            {
+                await dbTx.RollbackAsync(cancellationToken);
+                throw;
+            }
+        }
+        else
+        {
+            await paymentsDb.SaveChangesAsync(cancellationToken);
+            await learningDb.SaveChangesAsync(cancellationToken);
+            if (catalogDb != null)
+                await catalogDb.SaveChangesAsync(cancellationToken);
+        }
 
         return RefundOrderResult.Success($"Order refunded. {enrollments.Count} enrollment(s) revoked. Reason: {request.Reason}");
     }

@@ -6,7 +6,8 @@ public enum OrderStatus
     Paid = 1,
     Failed = 2,
     Refunded = 3,
-    Cancelled = 4
+    Cancelled = 4,
+    PendingVerification = 5
 }
 
 public enum PaymentStatus
@@ -15,14 +16,17 @@ public enum PaymentStatus
     Succeeded = 1,
     Failed = 2,
     Refunded = 3,
-    Cancelled = 4
+    Cancelled = 4,
+    PendingVerification = 5
 }
 
 public enum PaymentGateway
 {
     Paymob = 0,
     Fawry = 1,
-    Stripe = 2
+    Stripe = 2,
+    InstaPay = 3,
+    ManualTransfer = 4
 }
 
 public enum DiscountType

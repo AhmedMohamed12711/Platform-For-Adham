@@ -133,6 +133,17 @@ public class ProcessWebhookCommandHandler(
         foreach (var course in courses)
             course.EnrolledStudentsCount++;
 
+        // Clear student cart upon successful payment
+        var cart = await paymentsDb.Carts
+            .Include(c => c.Items)
+            .FirstOrDefaultAsync(c => c.StudentId == order.StudentId, cancellationToken);
+        if (cart != null && cart.Items.Any())
+        {
+            paymentsDb.CartItems.RemoveRange(cart.Items);
+            cart.CouponId = null;
+            cart.UpdatedAt = DateTime.UtcNow;
+        }
+
         // Share one database transaction across all three contexts
         // (same SQL Server database -> enlist every context in one commit).
         var paymentsDatabase = paymentsDb.Database;

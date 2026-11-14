@@ -1,7 +1,7 @@
 # 📚 3D Learning Platform — Complete API Documentation
 
 > **Build Status:** ✅ Build Succeeded (0 Errors)  
-> **Tests:** ✅ 46/46 Passed  
+> **Tests:** ✅ 55/55 Passed  
 > **Architecture:** Modular Monolith — Clean Architecture + CQRS (MediatR)  
 > **Auth:** JWT Bearer + Refresh Token Rotation  
 > **Base URL:** `https://localhost:7xxx/api`
@@ -598,6 +598,123 @@ Get order details by ID (own orders only).
 
 ---
 
+### `GET /api/orders/instapay-instructions` (Public)
+Get InstaPay payment details and transfer instructions for students.
+
+**Response (200):**
+```json
+{
+  "accountHandle": "adhamtarek1144@instapay",
+  "phoneNumber": "01555707915",
+  "paymentLink": "https://ipn.eg/S/adhamtarek1144/instapay/8II4oY",
+  "accountName": "Adham Tarek",
+  "instructions": "1. حول المبلغ المطلوب عبر تطبيق انستاباي إلى adhamtarek1144@instapay أو رقم 01555707915 أو الرابط المباشر.\n2. التقط سكرين شوت لإيصال التحويل الناجح.\n3. ارفع صورة الإيصال واكتب رقم المحفظة أو اسم الحساب المحول منه.\n4. سيتم مراجعة الطلب وتفعيل الكورسات في حسابك فوراً."
+}
+```
+
+---
+
+### `POST /api/orders/{id}/receipt` 🔒
+Submit payment receipt using an image URL (Student).
+
+**Request Body:**
+```json
+{
+  "senderDetails": "01555707915 - Adham Tarek",
+  "receiptImageUrl": "https://example.com/receipt.jpg"
+}
+```
+
+**Response (200):**
+```json
+{
+  "succeeded": true,
+  "orderId": "guid",
+  "message": "Receipt submitted successfully! Your payment is currently under review by the administration.",
+  "errors": []
+}
+```
+
+---
+
+### `POST /api/orders/{id}/receipt/upload` 🔒 (multipart/form-data)
+Submit payment receipt by uploading an image or PDF file (Student).
+
+**Form Data:**
+* `file`: (Binary image: JPG, PNG, WEBP, or PDF up to 10MB)
+* `senderDetails`: "01555707915"
+
+**Response (200):**
+```json
+{
+  "succeeded": true,
+  "orderId": "guid",
+  "message": "Receipt submitted successfully! Your payment is currently under review by the administration.",
+  "errors": []
+}
+```
+
+---
+
+## 5.1 Admin Manual Payments Management 🔒 (Admin Role)
+
+### `GET /api/admin/orders/pending-verification`
+List all manual payment orders waiting for admin approval.
+
+**Response (200):**
+```json
+[
+  {
+    "orderId": "guid",
+    "paymentId": "guid",
+    "studentId": "guid",
+    "studentEmail": "student@example.com",
+    "amount": 1800.00,
+    "orderStatus": "PendingVerification",
+    "paymentStatus": "PendingVerification",
+    "receiptImageUrl": "/uploads/receipts/xxxx.png",
+    "senderDetails": "01555707915",
+    "createdAt": "2026-11-14T...",
+    "items": [
+      { "courseId": "guid", "courseTitle": "3ds Max ArchViz", "unitPrice": 1800.00 }
+    ]
+  }
+]
+```
+
+---
+
+### `POST /api/admin/orders/{id}/approve-payment`
+Approve a pending manual payment. Marks order as `Paid`, grants enrollments to the student, increments enrolled counts, and clears the student's cart atomically.
+
+**Response (200):**
+```json
+{
+  "message": "Order guid approved successfully. 1 enrollment(s) granted to student."
+}
+```
+
+---
+
+### `POST /api/admin/orders/{id}/reject-payment`
+Reject a pending manual payment with a reason.
+
+**Request Body:**
+```json
+{
+  "reason": "صورة الإيصال غير واضحة، برجاء إعادة الإرسال."
+}
+```
+
+**Response (200):**
+```json
+{
+  "message": "Order guid rejected. Reason: صورة الإيصال غير واضحة، برجاء إعادة الإرسال."
+}
+```
+
+---
+
 ## 6. Enrollments & Student Dashboard 🔒
 
 ### `GET /api/enrollments`
@@ -728,6 +845,54 @@ Public certificate verification (no auth).
   "studentName": "Ahmed Mohamed",
   "issuedAt": "2026-10-15T...",
   "verificationCode": "CERT-ABC123"
+}
+```
+
+---
+
+### `GET /api/certificates/{code}/pdf` (Public)
+Download the certificate as an official, high-resolution PDF document generated server-side using QuestPDF.
+
+**Response (200):**
+* Content-Type: `application/pdf`
+* Content-Disposition: `attachment; filename="Certificate_CERT-ABC123.pdf"`
+
+---
+
+## 7.1 Media & File Uploads 🔒
+
+### `POST /api/uploads/image` (Authorized)
+Upload an image (avatar, course thumbnail, marketing banner). Max 5MB.
+* Supported: `JPG`, `JPEG`, `PNG`, `WEBP`, `GIF`.
+
+**Form Data:**
+* `file`: Binary image file.
+
+**Response (200):**
+```json
+{
+  "url": "/uploads/images/a1b2c3d4.png",
+  "fileName": "thumbnail.png",
+  "sizeBytes": 245100
+}
+```
+
+---
+
+### `POST /api/uploads/asset` (Instructor, Admin)
+Upload course project files, assets, textures, or 3D models. Max 200MB.
+* Supported: `ZIP`, `RAR`, `7Z`, `PDF`, `BLEND`, `MAX`, `FBX`, `OBJ`, `C4D`, `PSD`, `MP4`.
+
+**Form Data:**
+* `file`: Binary asset file.
+
+**Response (200):**
+```json
+{
+  "url": "/uploads/assets/e5f6g7h8.zip",
+  "storageKey": "e5f6g7h8.zip",
+  "fileName": "archviz-assets.zip",
+  "sizeBytes": 52428800
 }
 ```
 

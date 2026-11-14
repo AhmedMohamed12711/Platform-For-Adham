@@ -176,3 +176,30 @@ public class CertificateCommandHandler(
         );
     }
 }
+
+public record GetCertificatePdfQuery(string VerificationCode) : IRequest<CertificatePdfResult?>;
+public record CertificatePdfResult(byte[] PdfBytes, string FileName);
+
+public class GetCertificatePdfQueryHandler(
+    ILearningDbContext learningDb,
+    ICertificateGenerator certGenerator)
+    : IRequestHandler<GetCertificatePdfQuery, CertificatePdfResult?>
+{
+    public async Task<CertificatePdfResult?> Handle(GetCertificatePdfQuery request, CancellationToken cancellationToken)
+    {
+        var cert = await learningDb.Certificates
+            .AsNoTracking()
+            .FirstOrDefaultAsync(c => c.VerificationCode == request.VerificationCode, cancellationToken);
+
+        if (cert == null) return null;
+
+        var pdfBytes = certGenerator.GenerateCertificatePdf(
+            cert.StudentName,
+            cert.CourseTitle,
+            cert.VerificationCode,
+            cert.IssuedAt);
+
+        var fileName = $"Certificate_{cert.VerificationCode}.pdf";
+        return new CertificatePdfResult(pdfBytes, fileName);
+    }
+}

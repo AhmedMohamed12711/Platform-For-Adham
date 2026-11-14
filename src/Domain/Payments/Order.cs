@@ -49,4 +49,9 @@ public class Payment
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? ProcessedAt { get; set; }
     public string? IdempotencyKey { get; set; }
+    public string? ReceiptImageUrl { get; set; }
+    public string? SenderDetails { get; set; }
+    public string? AdminNotes { get; set; }
+    public DateTime? VerifiedAt { get; set; }
+    public string? VerifiedBy { get; set; }
 }

@@ -74,6 +74,9 @@ public static class DependencyInjection
         services.Configure<Infrastructure.Email.EmailSettings>(configuration.GetSection(Infrastructure.Email.EmailSettings.SectionName));
         services.AddScoped<IEmailSender, Infrastructure.Email.SmtpEmailSender>();
 
+        // Bind InstaPaySettings
+        services.Configure<Application.Payments.Models.InstaPaySettings>(configuration.GetSection(Application.Payments.Models.InstaPaySettings.SectionName));
+
         // Register DbContext as IIdentityDbContext + ICmsDbContext
         services.AddScoped<IIdentityDbContext>(provider => provider.GetRequiredService<IdentityDbContext>());
         services.AddScoped<ICmsDbContext>(provider => provider.GetRequiredService<IdentityDbContext>());
@@ -82,6 +85,7 @@ public static class DependencyInjection
         services.AddScoped<IJwtTokenGenerator, JwtTokenGenerator>();
         services.AddSingleton<IAuthSettings, AuthSettingsAdapter>();
         services.AddScoped<IPaymentGateway, Infrastructure.Payments.MockPaymentGateway>();
+        services.AddScoped<ICertificateGenerator, Infrastructure.Certificates.QuestPdfCertificateGenerator>();
         services.AddScoped<IBackgroundJobScheduler, HangfireBackgroundJobScheduler>();
         services.AddScoped<CertificateIssuingJob>();
 

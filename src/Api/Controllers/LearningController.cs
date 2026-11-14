@@ -136,4 +136,20 @@ public class LearningController(ISender mediator) : ControllerBase
 
         return Ok(result);
     }
+
+    /// <summary>
+    /// Download course completion certificate as PDF.
+    /// </summary>
+    [HttpGet("/api/certificates/{code}/pdf")]
+    [AllowAnonymous]
+    public async Task<IActionResult> DownloadCertificatePdf(string code)
+    {
+        var result = await mediator.Send(new GetCertificatePdfQuery(code));
+        if (result == null)
+        {
+            return NotFound(new { Message = "Certificate not found." });
+        }
+
+        return File(result.PdfBytes, "application/pdf", result.FileName);
+    }
 }
