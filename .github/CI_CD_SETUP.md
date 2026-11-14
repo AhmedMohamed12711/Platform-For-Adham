@@ -14,6 +14,11 @@ Open the repository's **Settings > Secrets and variables > Actions** and create 
 | `MONOSTAR_PASSWORD` | The `userPWD` value in the Monostar publish settings file |
 | `MONOSTAR_CONNECTION_STRING` | The production SQL Server connection string from Monostar |
 | `JWT_SECRET` | A new, long random JWT signing secret |
+| `SMTP_SERVER` | SMTP hostname, e.g. `smtp.gmail.com` |
+| `SMTP_PORT` | SMTP port, normally `587` |
+| `SMTP_SENDER_EMAIL` | The mailbox used to send password-reset emails |
+| `SMTP_SENDER_NAME` | Optional display name for outgoing emails |
+| `SMTP_PASSWORD` | SMTP app password or provider credential |
 
 Create an optional GitHub Environment named `production` under **Settings > Environments**. Add required reviewers there if production deployments should need approval.
 

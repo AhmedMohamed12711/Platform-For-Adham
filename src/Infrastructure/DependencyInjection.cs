@@ -84,7 +84,6 @@ public static class DependencyInjection
         // Register services
         services.AddScoped<IJwtTokenGenerator, JwtTokenGenerator>();
         services.AddSingleton<IAuthSettings, AuthSettingsAdapter>();
-        services.AddScoped<IPaymentGateway, Infrastructure.Payments.MockPaymentGateway>();
         services.AddScoped<ICertificateGenerator, Infrastructure.Certificates.QuestPdfCertificateGenerator>();
         services.AddScoped<IBackgroundJobScheduler, HangfireBackgroundJobScheduler>();
         services.AddScoped<CertificateIssuingJob>();

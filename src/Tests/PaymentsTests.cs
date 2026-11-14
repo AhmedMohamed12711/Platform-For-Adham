@@ -197,7 +197,7 @@ public class PaymentsTests
     // ─── Test 5: Full Checkout Flow (Gateway-Based) ────────────────────────────
 
     [Fact]
-    public async Task Checkout_ShouldCreatePendingOrderWithPaymentUrl()
+    public async Task Checkout_ShouldCreatePendingInstaPayOrder()
     {
         var sp = BuildServiceProvider(Guid.NewGuid().ToString());
 
@@ -212,14 +212,11 @@ public class PaymentsTests
         var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
         var learningDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
         var catalogDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-        var gateway = scope.ServiceProvider.GetRequiredService<IPaymentGateway>();
-
-        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb, gateway).Handle(
+        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb).Handle(
             new CheckoutOrderCommand(Student1, "student@test.com"), CancellationToken.None);
 
         Assert.True(result.Succeeded);
         Assert.NotNull(result.OrderId);
-        Assert.NotNull(result.PaymentUrl); // Gateway returns payment URL
 
         var order = await paymentsDb.Orders.Include(o => o.Items).AsNoTracking()
             .FirstOrDefaultAsync(o => o.Id == result.OrderId);
@@ -275,9 +272,7 @@ public class PaymentsTests
         var learningDb = checkoutScope.ServiceProvider.GetRequiredService<ILearningDbContext>();
 
         var catalogDb = checkoutScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-        var gateway = checkoutScope.ServiceProvider.GetRequiredService<IPaymentGateway>();
-
-        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb, gateway).Handle(
+        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb).Handle(
             new CheckoutOrderCommand(Student1, "student@test.com"), CancellationToken.None);
 
         Assert.True(result.Succeeded);
@@ -448,9 +443,7 @@ public class PaymentsTests
         var paymentsDb = checkoutScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
         var learningDb = checkoutScope.ServiceProvider.GetRequiredService<ILearningDbContext>();
         var catalogDb2 = checkoutScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-        var gateway = checkoutScope.ServiceProvider.GetRequiredService<IPaymentGateway>();
-
-        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb2, gateway).Handle(
+        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb2).Handle(
             new CheckoutOrderCommand(Student1, "student@test.com"), CancellationToken.None);
 
         Assert.True(result.Succeeded);
@@ -493,9 +486,7 @@ public class PaymentsTests
         var paymentsDb = checkoutScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
         var learningDb = checkoutScope.ServiceProvider.GetRequiredService<ILearningDbContext>();
         var catalogDb = checkoutScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-        var gateway = checkoutScope.ServiceProvider.GetRequiredService<IPaymentGateway>();
-
-        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb, gateway).Handle(
+        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb).Handle(
             new CheckoutOrderCommand(Student1, "student@test.com"), CancellationToken.None);
 
         Assert.False(result.Succeeded);
@@ -703,9 +694,7 @@ public class PaymentsTests
             var pDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
             var lDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
             var cDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-            var gateway = scope.ServiceProvider.GetRequiredService<IPaymentGateway>();
-
-            var handler = new Application.Payments.Commands.Refund.RefundOrderCommandHandler(pDb, lDb, gateway, cDb);
+            var handler = new Application.Payments.Commands.Refund.RefundOrderCommandHandler(pDb, lDb, cDb);
             var result = await handler.Handle(new Application.Payments.Commands.Refund.RefundOrderCommand(orderId, "Customer request"), CancellationToken.None);
 
             Assert.True(result.Succeeded);

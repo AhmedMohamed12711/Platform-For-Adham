@@ -24,7 +24,7 @@
 12. [CMS (Home Page)](#11-cms-home-page--newsletter)
 13. [Admin Panel](#12-admin-panel)
 14. [Admin Payments](#13-admin-payments--coupons--enrollments)
-15. [Webhooks](#14-webhooks)
+15. [Payment verification](#14-payment-verification)
 
 ---
 
@@ -35,7 +35,7 @@
 |--------|---------------|
 | **Identity** | Registration, login, JWT, refresh tokens, password reset, profile |
 | **Catalog** | Courses, sections, lessons, assets, categories, reviews, instructors |
-| **Payments** | Cart, checkout, orders, coupons, refunds, payment gateway integration |
+| **Payments** | Cart, InstaPay manual checkout, receipt review, orders, coupons, and refunds |
 | **Learning** | Enrollments, progress tracking, certificates, downloads |
 | **Quizzes** | Quiz CRUD, attempts, grading |
 | **Community** | Discussion posts, replies (Q&A per course/lesson) |
@@ -557,15 +557,16 @@ Remove applied coupon.
 ## 5. Orders & Payments 🔒
 
 ### `POST /api/orders/checkout`
-Create order from cart, initiate payment via gateway.
+Create an order from the cart for manual InstaPay transfer. Transfer the displayed amount, then submit the receipt for administrator review.
 
 **Response (200):**
 ```json
 {
   "orderId": "guid",
   "total": 199.99,
-  "message": "Order created. Complete payment to access your courses.",
-  "paymentUrl": "https://accept.paymob.com/pay/..."
+  "message": "Order created. Transfer the amount via InstaPay, then submit your receipt for review.",
+  "paymentMethod": "InstaPay",
+  "instructionsUrl": "/api/orders/instapay-instructions"
 }
 ```
 
@@ -1212,7 +1213,7 @@ Revoke enrollment.
 List all orders (filter by `status`, `from`, `to`).
 
 ### `POST /api/admin/orders/{id}/refund`
-Refund a paid order (revokes enrollments + gateway refund).
+Record a manual InstaPay refund and revoke the enrollments. The administrator must send the money through InstaPay separately.
 
 **Request Body:**
 ```json
@@ -1221,24 +1222,9 @@ Refund a paid order (revokes enrollments + gateway refund).
 
 ---
 
-## 14. Webhooks
+## 14. Payment verification
 
-### `POST /api/payments/webhook/{gateway}`
-Payment gateway callback (Paymob, Stripe, etc.). **No auth** — secured by HMAC signature.
-
-**Headers:** `X-Signature: hmac-signature`  
-**Body:** Raw gateway payload (JSON)  
-**Path:** `gateway` = `Mock`, `Paymob`, `Stripe`
-
-**Security:**
-1. HMAC signature verification
-2. Amount reconciliation (gateway amount vs order total)
-3. Idempotency (duplicate webhooks safely ignored)
-
-**Response (200):**
-```json
-{ "succeeded": true, "message": "Payment confirmed. 2 enrollment(s) granted." }
-```
+Online payment webhooks are disabled. Payments are completed only through InstaPay manual transfer: the student uploads a receipt and an administrator approves or rejects it. The platform emails all administrators after a receipt is submitted, and emails the student after approval or rejection.
 
 ---
 
@@ -1278,7 +1264,7 @@ All errors follow a consistent format:
 |---------|---------------|
 | **Server-side pricing** | Cart & checkout NEVER trust client-sent prices — always loaded from Catalog DB |
 | **JWT secrets** | Not in source control. Loaded from environment variables / user-secrets |
-| **Webhook security** | HMAC signature verification + amount reconciliation + idempotency |
+| **Payment verification** | Admin reviews the private InstaPay receipt before activating enrollment |
 | **Review integrity** | Enrollment required + one per student + default Pending moderation |
 | **Password hashing** | ASP.NET Identity (bcrypt/PBKDF2) |
 | **Refresh token rotation** | Old token revoked on each refresh |

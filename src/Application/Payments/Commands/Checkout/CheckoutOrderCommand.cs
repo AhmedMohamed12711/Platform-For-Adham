@@ -15,14 +15,13 @@ public record CheckoutOrderResult(
     Guid? OrderId,
     decimal TotalAfterCoupon,
     string Message,
-    string? PaymentUrl,
     IReadOnlyList<string> Errors
 )
 {
-    public static CheckoutOrderResult Success(Guid orderId, decimal total, string msg, string? paymentUrl = null) =>
-        new(true, orderId, total, msg, paymentUrl, []);
+    public static CheckoutOrderResult Success(Guid orderId, decimal total, string msg) =>
+        new(true, orderId, total, msg, []);
     public static CheckoutOrderResult Failure(string error) =>
-        new(false, null, 0, string.Empty, null, [error]);
+        new(false, null, 0, string.Empty, [error]);
 }
 
 public class CheckoutOrderCommandValidator : AbstractValidator<CheckoutOrderCommand>
@@ -38,7 +37,6 @@ public class CheckoutOrderCommandHandler(
     IPaymentsDbContext paymentsDbContext,
     ILearningDbContext learningDbContext,
     ICatalogDbContext catalogDbContext,
-    IPaymentGateway paymentGateway,
     ICurrentUserService? currentUser = null)
     : IRequestHandler<CheckoutOrderCommand, CheckoutOrderResult>
 {
@@ -151,28 +149,15 @@ public class CheckoutOrderCommandHandler(
         totalAfterCoupon = order.TotalAfterCoupon;
         discountAmount = order.CouponDiscountAmount;
 
-        // ─── Initiate Payment via Gateway ──────────────────────────────────────
-        var courseNames = string.Join(", ", cart.Items.Select(i => i.CourseTitle));
-        var paymentResult = await paymentGateway.InitiatePaymentAsync(
-            order.Id, totalAfterCoupon, request.StudentEmail,
-            $"3D Learning Platform - {courseNames}", cancellationToken);
-
-        if (!paymentResult.Succeeded)
-        {
-            order.Status = OrderStatus.Failed;
-            await paymentsDbContext.SaveChangesAsync(cancellationToken);
-            return CheckoutOrderResult.Failure($"Payment initiation failed: {paymentResult.Error}");
-        }
-
-        // Create Payment record
+        // InstaPay is a manual-transfer flow. The student transfers the amount and
+        // submits a receipt; an administrator then verifies it before enrollment.
         var payment = new Payment
         {
             OrderId = order.Id,
-            Gateway = paymentGateway.GatewayType,
-            GatewayRef = paymentResult.GatewayRef,
+            Gateway = PaymentGateway.InstaPay,
             Amount = totalAfterCoupon,
             Status = PaymentStatus.Pending,
-            IdempotencyKey = $"{order.Id}-{paymentGateway.GatewayType}"
+            IdempotencyKey = $"{order.Id}-{PaymentGateway.InstaPay}"
         };
 
         paymentsDbContext.Payments.Add(payment);
@@ -205,11 +190,10 @@ public class CheckoutOrderCommandHandler(
 
         return CheckoutOrderResult.Success(
             order.Id, totalAfterCoupon,
-            "Order created. Complete payment to access your courses.",
-            paymentResult.PaymentUrl);
+            "Order created. Transfer the amount via InstaPay, then submit your receipt for review.");
     }
 
-    /// <summary>Grants enrollments and updates enrolled count — shared by checkout (free) and webhook (paid).</summary>
+    /// <summary>Grants enrollments and updates enrolled count for free orders.</summary>
     internal async Task GrantEnrollmentsAsync(Order order, Guid studentId, CancellationToken cancellationToken)
     {
         foreach (var item in order.Items)

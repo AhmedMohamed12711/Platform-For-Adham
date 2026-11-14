@@ -2,10 +2,12 @@ using Application.Common.Interfaces;
 using Application.Common.Security;
 using Application.Payments.DTOs;
 using Application.Payments.Models;
+using Domain.Identity;
 using Domain.Learning;
 using Domain.Payments;
 using FluentValidation;
 using MediatR;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
@@ -36,7 +38,9 @@ public class SubmitPaymentReceiptCommandValidator : AbstractValidator<SubmitPaym
 
 public class SubmitPaymentReceiptCommandHandler(
     IPaymentsDbContext paymentsDb,
-    ICurrentUserService? currentUser = null)
+    ICurrentUserService? currentUser = null,
+    UserManager<User>? userManager = null,
+    IEmailSender? emailSender = null)
     : IRequestHandler<SubmitPaymentReceiptCommand, SubmitReceiptResultDto>
 {
     public async Task<SubmitReceiptResultDto> Handle(
@@ -91,6 +95,8 @@ public class SubmitPaymentReceiptCommandHandler(
         payment.SenderDetails = request.SenderDetails;
 
         await paymentsDb.SaveChangesAsync(cancellationToken);
+        await PaymentEmailNotifications.NotifyAdminsOfSubmittedReceiptAsync(
+            userManager, emailSender, order, cancellationToken);
 
         return new SubmitReceiptResultDto(
             true,
@@ -116,7 +122,8 @@ public record ManualPaymentActionResultDto(
 public class ApproveManualPaymentCommandHandler(
     IPaymentsDbContext paymentsDb,
     ILearningDbContext learningDb,
-    ICatalogDbContext catalogDb)
+    ICatalogDbContext catalogDb,
+    IEmailSender? emailSender = null)
     : IRequestHandler<ApproveManualPaymentCommand, ManualPaymentActionResultDto>
 {
     public async Task<ManualPaymentActionResultDto> Handle(
@@ -138,17 +145,22 @@ public class ApproveManualPaymentCommandHandler(
             return new ManualPaymentActionResultDto(true, "Order is already approved and paid.", []);
         }
 
-        var payment = order.Payments.OrderByDescending(p => p.CreatedAt).FirstOrDefault();
-        if (payment == null)
+        if (order.Status != OrderStatus.PendingVerification)
         {
-            payment = new Payment
-            {
-                OrderId = order.Id,
-                Gateway = PaymentGateway.InstaPay,
-                Amount = order.TotalAfterCoupon,
-                CreatedAt = DateTime.UtcNow
-            };
-            paymentsDb.Payments.Add(payment);
+            return new ManualPaymentActionResultDto(false,
+                "An order can only be approved after its InstaPay receipt has been submitted.",
+                ["Order is not awaiting payment verification."]);
+        }
+
+        var payment = order.Payments
+            .OrderByDescending(p => p.CreatedAt)
+            .FirstOrDefault(p => p.Status == PaymentStatus.PendingVerification && p.Gateway == PaymentGateway.InstaPay);
+
+        if (payment == null || string.IsNullOrWhiteSpace(payment.ReceiptImageUrl))
+        {
+            return new ManualPaymentActionResultDto(false,
+                "A valid InstaPay receipt is required before approval.",
+                ["Receipt is missing."]);
         }
 
         // Update Order & Payment
@@ -236,6 +248,9 @@ public class ApproveManualPaymentCommandHandler(
             await catalogDb.SaveChangesAsync(cancellationToken);
         }
 
+        await PaymentEmailNotifications.NotifyStudentOfDecisionAsync(
+            emailSender, order, approved: true, reason: null, cancellationToken);
+
         return new ManualPaymentActionResultDto(
             true,
             $"Order {order.Id} approved successfully. {order.Items.Count} enrollment(s) granted to student.",
@@ -251,7 +266,9 @@ public record RejectManualPaymentCommand(
     string AdminIdentifier
 ) : IRequest<ManualPaymentActionResultDto>;
 
-public class RejectManualPaymentCommandHandler(IPaymentsDbContext paymentsDb)
+public class RejectManualPaymentCommandHandler(
+    IPaymentsDbContext paymentsDb,
+    IEmailSender? emailSender = null)
     : IRequestHandler<RejectManualPaymentCommand, ManualPaymentActionResultDto>
 {
     public async Task<ManualPaymentActionResultDto> Handle(
@@ -280,6 +297,8 @@ public class RejectManualPaymentCommandHandler(IPaymentsDbContext paymentsDb)
         }
 
         await paymentsDb.SaveChangesAsync(cancellationToken);
+        await PaymentEmailNotifications.NotifyStudentOfDecisionAsync(
+            emailSender, order, approved: false, request.Reason, cancellationToken);
 
         return new ManualPaymentActionResultDto(
             true,
@@ -354,5 +373,69 @@ public class GetPaymentInstructionsQueryHandler(IOptions<InstaPaySettings> optio
         );
 
         return Task.FromResult(dto);
+    }
+}
+
+internal static class PaymentEmailNotifications
+{
+    public static async Task NotifyAdminsOfSubmittedReceiptAsync(
+        UserManager<User>? userManager,
+        IEmailSender? emailSender,
+        Order order,
+        CancellationToken cancellationToken)
+    {
+        if (userManager == null || emailSender == null)
+            return;
+
+        try
+        {
+            var admins = await userManager.GetUsersInRoleAsync(Roles.Admin);
+            var subject = $"New InstaPay receipt for order {order.Id}";
+            var body = $"<p>A student has submitted an InstaPay receipt for review.</p>" +
+                       $"<p><strong>Order:</strong> {order.Id}<br/>" +
+                       $"<strong>Amount:</strong> {order.TotalAfterCoupon:0.00}<br/>" +
+                       $"<strong>Student:</strong> {System.Net.WebUtility.HtmlEncode(order.StudentEmail)}</p>";
+
+            foreach (var email in admins
+                         .Select(admin => admin.Email)
+                         .Where(email => !string.IsNullOrWhiteSpace(email))
+                         .Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                await emailSender.SendEmailAsync(email!, subject, body, cancellationToken);
+            }
+        }
+        catch
+        {
+            // Notifications must never prevent a valid receipt from being queued.
+        }
+    }
+
+    public static async Task NotifyStudentOfDecisionAsync(
+        IEmailSender? emailSender,
+        Order order,
+        bool approved,
+        string? reason,
+        CancellationToken cancellationToken)
+    {
+        if (emailSender == null || string.IsNullOrWhiteSpace(order.StudentEmail))
+            return;
+
+        try
+        {
+            var subject = approved
+                ? "Your InstaPay payment has been approved"
+                : "Your InstaPay payment needs attention";
+            var body = approved
+                ? $"<p>Your payment for order <strong>{order.Id}</strong> has been approved. Your courses are now available in your account.</p>"
+                : $"<p>Your payment receipt for order <strong>{order.Id}</strong> was not approved.</p>" +
+                  $"<p><strong>Reason:</strong> {System.Net.WebUtility.HtmlEncode(reason ?? "Please contact support.")}</p>" +
+                  "<p>You may submit a new, clear receipt from your order page.</p>";
+
+            await emailSender.SendEmailAsync(order.StudentEmail, subject, body, cancellationToken);
+        }
+        catch
+        {
+            // Payment state has already been committed; an email outage must not roll it back.
+        }
     }
 }

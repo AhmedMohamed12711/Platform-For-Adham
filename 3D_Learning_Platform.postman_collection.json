@@ -261,7 +261,7 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"gateway\": \"Paymob\"\n}"
+						"raw": ""
 						},
 						"url": {
 							"raw": "{{baseUrl}}/api/orders/checkout",

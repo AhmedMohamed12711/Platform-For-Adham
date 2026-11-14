@@ -2,6 +2,7 @@ using Application.Payments.Commands.Checkout;
 using Application.Payments.Commands.ManualPayment;
 using Application.Payments.Commands.Refund;
 using Application.Payments.Queries;
+using Application.Common.Interfaces;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting;
@@ -9,6 +10,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using System.IO;
 using System.Security.Claims;
+using Microsoft.EntityFrameworkCore;
 
 namespace Api.Controllers;
 
@@ -45,7 +47,8 @@ public class OrdersController(ISender sender) : ControllerBase
             orderId = result.OrderId,
             total = result.TotalAfterCoupon,
             message = result.Message,
-            paymentUrl = result.PaymentUrl
+            paymentMethod = "InstaPay",
+            instructionsUrl = "/api/orders/instapay-instructions"
         });
     }
 
@@ -87,26 +90,59 @@ public class OrdersController(ISender sender) : ControllerBase
             return BadRequest(new { errors = new[] { "File size exceeds 10MB limit." } });
         }
 
-        var webRoot = env.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
-        var uploadsDir = Path.Combine(webRoot, "uploads", "receipts");
-        Directory.CreateDirectory(uploadsDir);
-
-        var fileName = $"{Guid.NewGuid():N}{ext}";
-        var filePath = Path.Combine(uploadsDir, fileName);
-
-        await using (var stream = new FileStream(filePath, FileMode.Create))
+        if (!await HasExpectedReceiptSignatureAsync(req.File, ext, ct))
         {
-            await req.File.CopyToAsync(stream, ct);
+            return BadRequest(new { errors = new[] { "The uploaded file content does not match its declared image or PDF format." } });
         }
 
-        var receiptImageUrl = $"/uploads/receipts/{fileName}";
-        var command = new SubmitPaymentReceiptCommand(id, CurrentUserId, req.SenderDetails, receiptImageUrl);
-        var result = await sender.Send(command, ct);
+        // Receipts contain personal payment data. Keep them outside wwwroot so
+        // they can only be retrieved through the admin-only endpoint below.
+        var contentRoot = env.ContentRootPath ?? Directory.GetCurrentDirectory();
+        var receiptsDir = Path.Combine(contentRoot, "App_Data", "receipts");
+        Directory.CreateDirectory(receiptsDir);
+        var fileName = $"{Guid.NewGuid():N}{ext}";
+        var filePath = Path.Combine(receiptsDir, fileName);
 
-        if (!result.Succeeded)
-            return BadRequest(new { errors = result.Errors, message = result.Message });
+        try
+        {
+            await using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await req.File.CopyToAsync(stream, ct);
+            }
 
-        return Ok(result);
+            var command = new SubmitPaymentReceiptCommand(id, CurrentUserId, req.SenderDetails, $"receipt:{fileName}");
+            var result = await sender.Send(command, ct);
+
+            if (!result.Succeeded)
+            {
+                System.IO.File.Delete(filePath);
+                return BadRequest(new { errors = result.Errors, message = result.Message });
+            }
+
+            return Ok(result);
+        }
+        catch
+        {
+            if (System.IO.File.Exists(filePath))
+                System.IO.File.Delete(filePath);
+            throw;
+        }
+    }
+
+    private static async Task<bool> HasExpectedReceiptSignatureAsync(IFormFile file, string extension, CancellationToken ct)
+    {
+        var header = new byte[12];
+        await using var stream = file.OpenReadStream();
+        var count = await stream.ReadAsync(header.AsMemory(0, header.Length), ct);
+
+        return extension switch
+        {
+            ".jpg" or ".jpeg" => count >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF,
+            ".png" => count >= 8 && header.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }),
+            ".webp" => count >= 12 && header.AsSpan(0, 4).SequenceEqual("RIFF"u8) && header.AsSpan(8, 4).SequenceEqual("WEBP"u8),
+            ".pdf" => count >= 5 && header.AsSpan(0, 5).SequenceEqual("%PDF-"u8),
+            _ => false
+        };
     }
 
     /// <summary>Get all orders for the current student.</summary>
@@ -131,7 +167,7 @@ public class OrdersController(ISender sender) : ControllerBase
 [ApiController]
 [Route("api/admin/orders")]
 [Authorize(Roles = "Admin")]
-public class AdminOrdersController(ISender sender) : ControllerBase
+public class AdminOrdersController(ISender sender, IPaymentsDbContext paymentsDb) : ControllerBase
 {
     /// <summary>List all orders (optionally filter by status, date range).</summary>
     [HttpGet]
@@ -151,7 +187,41 @@ public class AdminOrdersController(ISender sender) : ControllerBase
     public async Task<IActionResult> GetPendingVerificationOrders(CancellationToken ct)
     {
         var orders = await sender.Send(new GetPendingManualPaymentsQuery(), ct);
-        return Ok(orders);
+        return Ok(orders.Select(order => order with
+        {
+            ReceiptImageUrl = order.ReceiptImageUrl?.StartsWith("receipt:", StringComparison.Ordinal) == true
+                ? $"/api/admin/orders/{order.OrderId}/receipt-file"
+                : order.ReceiptImageUrl
+        }));
+    }
+
+    /// <summary>Return a private payment receipt to an administrator.</summary>
+    [HttpGet("{id:guid}/receipt-file")]
+    public async Task<IActionResult> GetReceiptFile(Guid id, [FromServices] IWebHostEnvironment env, CancellationToken ct)
+    {
+        var receiptReference = await paymentsDb.Payments
+            .AsNoTracking()
+            .Where(payment => payment.OrderId == id && payment.ReceiptImageUrl != null)
+            .OrderByDescending(payment => payment.CreatedAt)
+            .Select(payment => payment.ReceiptImageUrl)
+            .FirstOrDefaultAsync(ct);
+
+        if (string.IsNullOrWhiteSpace(receiptReference) || !receiptReference.StartsWith("receipt:", StringComparison.Ordinal))
+            return NotFound();
+
+        var fileName = Path.GetFileName(receiptReference["receipt:".Length..]);
+        var filePath = Path.Combine(env.ContentRootPath ?? Directory.GetCurrentDirectory(), "App_Data", "receipts", fileName);
+        if (!System.IO.File.Exists(filePath))
+            return NotFound();
+
+        var contentType = Path.GetExtension(fileName).ToLowerInvariant() switch
+        {
+            ".pdf" => "application/pdf",
+            ".png" => "image/png",
+            ".webp" => "image/webp",
+            _ => "image/jpeg"
+        };
+        return PhysicalFile(filePath, contentType, enableRangeProcessing: true);
     }
 
     /// <summary>Approve a pending manual payment, mark as Paid and grant enrollments.</summary>
@@ -178,7 +248,7 @@ public class AdminOrdersController(ISender sender) : ControllerBase
         return Ok(new { message = result.Message });
     }
 
-    /// <summary>Refund a paid order — revokes enrollments and issues gateway refund.</summary>
+    /// <summary>Record a manual InstaPay refund and revoke enrollments.</summary>
     [HttpPost("{id:guid}/refund")]
     public async Task<IActionResult> RefundOrder(Guid id, [FromBody] RefundOrderRequest request, CancellationToken ct)
     {

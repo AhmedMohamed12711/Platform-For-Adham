@@ -28,7 +28,6 @@ public class RefundOrderCommandValidator : AbstractValidator<RefundOrderCommand>
 public class RefundOrderCommandHandler(
     IPaymentsDbContext paymentsDb,
     ILearningDbContext learningDb,
-    IPaymentGateway paymentGateway,
     ICatalogDbContext? catalogDb = null)
     : IRequestHandler<RefundOrderCommand, RefundOrderResult>
 {
@@ -47,15 +46,10 @@ public class RefundOrderCommandHandler(
 
         // Find the successful payment
         var payment = order.Payments.FirstOrDefault(p => p.Status == PaymentStatus.Succeeded);
-        if (payment != null && !string.IsNullOrEmpty(payment.GatewayRef))
+        if (payment != null)
         {
-            // Attempt refund via gateway
-            var refundResult = await paymentGateway.RefundAsync(
-                payment.GatewayRef, order.TotalAfterCoupon, cancellationToken);
-
-            if (!refundResult.Succeeded)
-                return RefundOrderResult.Failure($"Gateway refund failed: {refundResult.Error}");
-
+            // InstaPay transfers are manual. This records the refund in the
+            // platform only; the administrator must send the money separately.
             payment.Status = PaymentStatus.Refunded;
             payment.ProcessedAt = DateTime.UtcNow;
         }
@@ -125,6 +119,6 @@ public class RefundOrderCommandHandler(
                 await catalogDb.SaveChangesAsync(cancellationToken);
         }
 
-        return RefundOrderResult.Success($"Order refunded. {enrollments.Count} enrollment(s) revoked. Reason: {request.Reason}");
+        return RefundOrderResult.Success($"Refund recorded. Send {order.TotalAfterCoupon} manually via InstaPay. {enrollments.Count} enrollment(s) revoked. Reason: {request.Reason}");
     }
 }

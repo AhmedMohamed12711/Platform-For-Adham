@@ -8,7 +8,7 @@ namespace Infrastructure.Persistence;
 public class CatalogDbContext(DbContextOptions<CatalogDbContext> options)
     : DbContext(options), ICatalogDbContext
 {
-    public DatabaseFacade Database => base.Database;
+    public new DatabaseFacade Database => base.Database;
     public DbSet<Category> Categories => Set<Category>();
     public DbSet<SoftwareTag> SoftwareTags => Set<SoftwareTag>();
     public DbSet<Course> Courses => Set<Course>();

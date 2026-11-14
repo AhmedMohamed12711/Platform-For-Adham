@@ -10,7 +10,7 @@ namespace Infrastructure.Persistence;
 public class LearningDbContext(DbContextOptions<LearningDbContext> options)
     : DbContext(options), ILearningDbContext, ILearningProgressDbContext
 {
-    public DatabaseFacade Database => base.Database;
+    public new DatabaseFacade Database => base.Database;
     public DbSet<Enrollment> Enrollments => Set<Enrollment>();
     public DbSet<LessonProgress> LessonProgressRecords => Set<LessonProgress>();
     public DbSet<Certificate> Certificates => Set<Certificate>();

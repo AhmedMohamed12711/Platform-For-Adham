@@ -8,7 +8,7 @@ namespace Infrastructure.Persistence;
 public class PaymentsDbContext(DbContextOptions<PaymentsDbContext> options)
     : DbContext(options), IPaymentsDbContext
 {
-    public DatabaseFacade Database => base.Database;
+    public new DatabaseFacade Database => base.Database;
     public DbSet<Cart> Carts => Set<Cart>();
     public DbSet<CartItem> CartItems => Set<CartItem>();
     public DbSet<Order> Orders => Set<Order>();

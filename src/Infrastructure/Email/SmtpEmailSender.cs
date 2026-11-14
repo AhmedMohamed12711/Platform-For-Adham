@@ -20,8 +20,8 @@ public class SmtpEmailSender(
         if (string.IsNullOrWhiteSpace(_settings.Password))
         {
             logger.LogWarning(
-                "[DEV MODE] Email password is not configured in EmailSettings. Skipping SMTP send. Email body:\n{Body}",
-                body);
+                "SMTP credentials are not configured. Email to {ToEmail} was not sent.",
+                toEmail);
             return;
         }
 
@@ -43,8 +43,7 @@ public class SmtpEmailSender(
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to send email to {ToEmail}. Fallback logged body: {Body}", toEmail, body);
-            // Non-blocking in dev if SMTP fails
+            logger.LogError(ex, "Failed to send email to {ToEmail}.", toEmail);
         }
     }
 }

@@ -1,35 +1,18 @@
-using Application.Payments.Commands.Webhook;
-using Domain.Payments;
-using MediatR;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Api.Controllers;
 
 [ApiController]
 [Route("api/payments/webhook")]
-public class WebhookController(ISender mediator) : ControllerBase
+public class WebhookController : ControllerBase
 {
-    /// <summary>
-    /// Receive payment gateway callback (Paymob, Stripe, etc.)
-    /// No authentication — secured by HMAC signature verification in handler.
-    /// </summary>
+    /// <summary>Online-gateway webhooks are disabled while payments are verified manually through InstaPay.</summary>
     [HttpPost("{gateway}")]
-    public async Task<IActionResult> ProcessWebhook(
-        string gateway,
-        [FromBody] object payload,
-        [FromHeader(Name = "X-Signature")] string? signature = null)
+    public IActionResult ProcessWebhook(string gateway)
     {
-        if (!Enum.TryParse<PaymentGateway>(gateway, true, out var gatewayEnum))
+        return StatusCode(StatusCodes.Status410Gone, new
         {
-            return BadRequest(new { Message = $"Unknown payment gateway: {gateway}" });
-        }
-
-        var result = await mediator.Send(new ProcessWebhookCommand(
-            gatewayEnum,
-            payload?.ToString() ?? string.Empty,
-            signature
-        ));
-
-        return result.Succeeded ? Ok(result) : BadRequest(result);
+            message = "Online payment webhooks are disabled. Payments are verified manually through InstaPay."
+        });
     }
 }
