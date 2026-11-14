@@ -89,10 +89,7 @@ jobs:
             'MONOSTAR_USERNAME',
             'MONOSTAR_PASSWORD',
             'MONOSTAR_CONNECTION_STRING',
-            'JWT_SECRET',
-            'SMTP_SERVER',
-            'SMTP_SENDER_EMAIL',
-            'SMTP_PASSWORD'
+            'JWT_SECRET'
           )
 
           foreach ($name in $required) {
