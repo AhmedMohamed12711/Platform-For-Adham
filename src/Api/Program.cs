@@ -195,16 +195,13 @@ try
         };
     });
 
-    // Swagger only in Development — never expose API docs in Production
-    if (app.Environment.IsDevelopment())
+    // Swagger UI enabled
+    app.UseSwagger();
+    app.UseSwaggerUI(c =>
     {
-        app.UseSwagger();
-        app.UseSwaggerUI(c =>
-        {
-            c.SwaggerEndpoint("/swagger/v1/swagger.json", "3D Learning Platform API v1");
-            c.RoutePrefix = "swagger";
-        });
-    }
+        c.SwaggerEndpoint("/swagger/v1/swagger.json", "3D Learning Platform API v1");
+        c.RoutePrefix = "swagger";
+    });
 
     app.UseHttpsRedirection();
     app.UseStaticFiles();
