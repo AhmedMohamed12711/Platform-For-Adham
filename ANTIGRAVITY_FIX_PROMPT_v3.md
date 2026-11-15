@@ -47,9 +47,9 @@ You are working on the .NET backend for the 3D Learning Platform (`ThreeDPlatfor
 - If any production code still uses InMemory, replace it with the SQL Server provider or with an explicit startup error.
 - Make sure the tests that rely on InMemory still compile and pass. Tests that need transactions must use SQL Server (for example, Testcontainers).
 
-## 7. Target framework mismatch (decision needed, then apply)
-- `Adham.md` says .NET 8 LTS. All projects in `src/` still target `net9.0`.
-- Stop and ask the owner which target to use before changing it. If the answer is .NET 8, change all `.csproj` files and the EF Core and JwtBearer packages to 8.x, build, and test. If the answer is .NET 9, update `Adham.md` section 11 and `README.md` to say so.
+## 7. Target framework: DECIDED, .NET 9
+- The owner chose .NET 9. Keep all projects on `net9.0` and the EF Core and JwtBearer 9.x packages.
+- `Adham.md` section 11 has been updated to .NET 9. Make sure `README.md` says .NET 9 too.
 
 ## 8. Hosting config check
 - `src/Api/web.config` now uses `hostingModel="OutOfProcess"`. The recent commits mention "Restore IIS in-process hosting". Confirm which model is correct for the production host and make sure `.github/workflows/ci-cd.yml` and `web.config` agree.

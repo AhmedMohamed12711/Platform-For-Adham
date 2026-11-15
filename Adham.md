@@ -222,7 +222,7 @@ One SQL Server database, **one EF Core DbContext per module** (module-owned tabl
 
 | Layer                     | Choice                                                                              |
 | ------------------------- | ----------------------------------------------------------------------------------- |
-| **Framework**       | .NET 8 (LTS), ASP.NET Core Web API                                                  |
+| **Framework**       | .NET 9, ASP.NET Core Web API                                                        |
 | **CQRS/Messaging**  | MediatR + domain/integration events in-process                                      |
 | **ORM / DB**        | EF Core 8 + SQL Server (Dapper allowed for heavy read queries)                      |
 | **Auth**            | ASP.NET Core Identity + JWT                                                         |

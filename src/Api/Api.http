@@ -1,6 +1,157 @@
 @Api_HostAddress = http://localhost:5273
+@email = student@example.com
+@password = ChangeMe123!
+@instructorEmail = instructor@example.com
+@instructorPassword = ChangeMe123!
+@adminEmail = admin@example.com
+@adminPassword = ChangeMe123!
 
-GET {{Api_HostAddress}}/weatherforecast/
-Accept: application/json
+# Paste tokens and IDs here as you go through the flow. Never commit real values.
+@studentToken = PASTE_STUDENT_TOKEN
+@instructorToken = PASTE_INSTRUCTOR_TOKEN
+@adminToken = PASTE_ADMIN_TOKEN
+@courseId = PASTE_COURSE_ID
+@lessonId = PASTE_LESSON_ID
+@assetId = PASTE_ASSET_ID
+@downloadTokenId = PASTE_DOWNLOAD_TOKEN_ID
+@certificateCode = PASTE_CERTIFICATE_CODE
 
-###
+### 1. Health check
+GET {{Api_HostAddress}}/health
+
+### 2. Register a student
+POST {{Api_HostAddress}}/api/auth/register
+Content-Type: application/json
+
+{
+  "fullName": "Test Student",
+  "email": "{{email}}",
+  "password": "{{password}}"
+}
+
+### 3. Login as student (copy accessToken into @studentToken)
+POST {{Api_HostAddress}}/api/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{email}}",
+  "password": "{{password}}"
+}
+
+### 4. Current user profile
+GET {{Api_HostAddress}}/api/auth/me
+Authorization: Bearer {{studentToken}}
+
+### 5. Browse courses (public)
+GET {{Api_HostAddress}}/api/courses
+
+### 6. Add course to cart
+POST {{Api_HostAddress}}/api/cart/items
+Authorization: Bearer {{studentToken}}
+Content-Type: application/json
+
+{
+  "courseId": "{{courseId}}"
+}
+
+### 7. Create PayPal order from cart
+POST {{Api_HostAddress}}/api/payments/paypal/create-order
+Authorization: Bearer {{studentToken}}
+Content-Type: application/json
+
+{
+  "returnUrl": "https://platformofcourses.runasp.net/api/payments/paypal/capture",
+  "cancelUrl": "https://platformofcourses.runasp.net/api/payments/paypal/cancel"
+}
+
+### 8. Forged webhook: must be rejected with 400 and change nothing
+POST {{Api_HostAddress}}/api/payments/webhook/paypal
+Content-Type: application/json
+
+{
+  "id": "WH-FORGED-1",
+  "event_type": "CHECKOUT.ORDER.APPROVED",
+  "resource": { "id": "FORGED-PAYPAL-ORDER" }
+}
+
+### 9. Student enrollments
+GET {{Api_HostAddress}}/api/enrollments
+Authorization: Bearer {{studentToken}}
+
+### 10. Record lesson progress
+POST {{Api_HostAddress}}/api/progress
+Authorization: Bearer {{studentToken}}
+Content-Type: application/json
+
+{
+  "courseId": "{{courseId}}",
+  "lessonId": "{{lessonId}}",
+  "watchedSeconds": 120,
+  "markAsCompleted": true
+}
+
+### 11. Course progress
+GET {{Api_HostAddress}}/api/progress/{{courseId}}
+Authorization: Bearer {{studentToken}}
+
+### 12. Create download token (enrolled students only)
+POST {{Api_HostAddress}}/api/progress/download-token
+Authorization: Bearer {{studentToken}}
+Content-Type: application/json
+
+{
+  "courseId": "{{courseId}}",
+  "lessonId": "{{lessonId}}",
+  "assetId": "{{assetId}}"
+}
+
+### 13. Download with token (single-use, 15 minutes)
+GET {{Api_HostAddress}}/api/progress/download/{{downloadTokenId}}
+
+### 14. Issue certificate (needs 100% progress and passed quizzes)
+POST {{Api_HostAddress}}/api/progress/{{courseId}}/certificate
+Authorization: Bearer {{studentToken}}
+Content-Type: application/json
+
+{
+  "courseId": "{{courseId}}"
+}
+
+### 15. Verify certificate (public)
+GET {{Api_HostAddress}}/api/certificates/{{certificateCode}}/verify
+
+### 16. Instructor login (copy accessToken into @instructorToken)
+POST {{Api_HostAddress}}/api/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{instructorEmail}}",
+  "password": "{{instructorPassword}}"
+}
+
+### 17. Instructor creates a course
+POST {{Api_HostAddress}}/api/instructor/courses
+Authorization: Bearer {{instructorToken}}
+Content-Type: application/json
+
+{
+  "title": "Test Course",
+  "description": "Test course description"
+}
+
+### 18. Admin login (copy accessToken into @adminToken)
+POST {{Api_HostAddress}}/api/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{adminEmail}}",
+  "password": "{{adminPassword}}"
+}
+
+### 19. Admin approves a course
+PUT {{Api_HostAddress}}/api/admin/courses/{{courseId}}/approve
+Authorization: Bearer {{adminToken}}
+
+### 20. Admin statistics
+GET {{Api_HostAddress}}/api/admin/statistics
+Authorization: Bearer {{adminToken}}
