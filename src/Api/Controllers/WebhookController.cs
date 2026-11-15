@@ -31,6 +31,9 @@ public class WebhookController(ISender sender, IPayPalService payPalService, ILo
             var eventType = doc.RootElement.TryGetProperty("event_type", out var etProp)
                 ? etProp.GetString()
                 : null;
+            var eventId = doc.RootElement.TryGetProperty("id", out var evIdProp)
+                ? evIdProp.GetString()
+                : null;
 
             logger.LogInformation("Received PayPal webhook event: {EventType}", eventType);
 
@@ -41,7 +44,7 @@ public class WebhookController(ISender sender, IPayPalService payPalService, ILo
                     var payPalOrderId = idProp.GetString();
                     if (!string.IsNullOrWhiteSpace(payPalOrderId))
                     {
-                        var result = await sender.Send(new CapturePayPalOrderCommand(payPalOrderId), ct);
+                        var result = await sender.Send(new CapturePayPalOrderCommand(payPalOrderId, null, eventId), ct);
                         logger.LogInformation("Auto-captured PayPal order from webhook: {Result}", result.Succeeded);
                     }
                 }

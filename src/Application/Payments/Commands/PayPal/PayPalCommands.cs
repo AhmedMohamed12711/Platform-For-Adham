@@ -253,7 +253,7 @@ public class CreatePayPalOrderCommandHandler(
     }
 }
 
-public record CapturePayPalOrderCommand(string PayPalOrderId, Guid? OrderId = null)
+public record CapturePayPalOrderCommand(string PayPalOrderId, Guid? OrderId = null, string? WebhookEventId = null)
     : IRequest<CapturePayPalOrderResult>;
 
 public record CapturePayPalOrderResult(
@@ -308,6 +308,19 @@ public class CapturePayPalOrderCommandHandler(
         }
 
         var order = payment.Order;
+
+        // Webhook de-duplication: the same PayPal event must never be processed twice
+        if (!string.IsNullOrWhiteSpace(request.WebhookEventId))
+        {
+            var eventSeen = await paymentsDb.Payments
+                .AnyAsync(p => p.GatewayEventId == request.WebhookEventId, cancellationToken);
+            if (eventSeen)
+            {
+                return CapturePayPalOrderResult.Success(
+                    order.Id, request.PayPalOrderId, payment.GatewayRef ?? string.Empty,
+                    "Duplicate webhook event ignored (idempotent).");
+            }
+        }
 
         // Idempotency: already paid
         if (payment.Status == PaymentStatus.Succeeded && order.Status == OrderStatus.Paid)
