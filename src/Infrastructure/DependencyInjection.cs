@@ -146,7 +146,6 @@ public static class DependencyInjection
         var catalogContext = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
         var paymentsContext = scope.ServiceProvider.GetRequiredService<PaymentsDbContext>();
         var learningContext = scope.ServiceProvider.GetRequiredService<LearningDbContext>();
-        await MarkLegacyInitialMigrationsAsAppliedAsync(identityContext);
 
         await identityContext.Database.MigrateAsync();
         await catalogContext.Database.MigrateAsync();
@@ -188,46 +187,5 @@ public static class DependencyInjection
                 });
             }
         }
-    }
-
-    private static async Task MarkLegacyInitialMigrationsAsAppliedAsync(DbContext dbContext)
-    {
-        if (!await dbContext.Database.CanConnectAsync())
-        {
-            return;
-        }
-
-        await dbContext.Database.ExecuteSqlRawAsync("""
-            IF OBJECT_ID(N'[dbo].[__EFMigrationsHistory]', N'U') IS NULL
-            BEGIN
-                CREATE TABLE [dbo].[__EFMigrationsHistory] (
-                    [MigrationId] nvarchar(150) NOT NULL,
-                    [ProductVersion] nvarchar(32) NOT NULL,
-                    CONSTRAINT [PK___EFMigrationsHistory] PRIMARY KEY ([MigrationId])
-                );
-            END
-            """);
-
-        await MarkMigrationIfTableExistsAsync(dbContext, "PasswordResetOtps", "20261014004903_InitialIdentity");
-        await MarkMigrationIfTableExistsAsync(dbContext, "Courses", "20261014004922_InitialCatalog");
-        await MarkMigrationIfTableExistsAsync(dbContext, "Orders", "20261014004941_InitialPayments");
-        await MarkMigrationIfTableExistsAsync(dbContext, "Enrollments", "20261014005005_InitialLearning");
-    }
-
-    private static Task MarkMigrationIfTableExistsAsync(DbContext dbContext, string tableName, string migrationId)
-    {
-        var fullTableName = $"[dbo].[{tableName}]";
-
-        return dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-            IF OBJECT_ID({fullTableName}, N'U') IS NOT NULL
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM [dbo].[__EFMigrationsHistory]
-                   WHERE [MigrationId] = {migrationId})
-            BEGIN
-                INSERT INTO [dbo].[__EFMigrationsHistory] ([MigrationId], [ProductVersion])
-                VALUES ({migrationId}, N'9.0.12');
-            END
-            """);
     }
 }
