@@ -1,4 +1,4 @@
-using System.Security.Claims;
+﻿using System.Security.Claims;
 using Application.Learning.Commands.Certificates;
 using Application.Learning.Commands.Downloads;
 using Application.Learning.Commands.Progress;
@@ -58,7 +58,7 @@ public class LearningController(ISender mediator) : ControllerBase
 
     /// <summary>
     /// Get secure signed video playback URL for a course lesson.
-    /// The storage key is resolved server-side from the Catalog lesson — never accepted from the client.
+    /// The storage key is resolved server-side from the Catalog lesson - never accepted from the client.
     /// </summary>
     [HttpGet("{courseId:guid}/lessons/{lessonId:guid}/play")]
     [Authorize]
@@ -76,7 +76,7 @@ public class LearningController(ISender mediator) : ControllerBase
 
     /// <summary>
     /// Generate a single-use, time-limited secure download token for a lesson asset.
-    /// The storage key is resolved server-side from the Catalog asset — never accepted from the client.
+    /// The storage key is resolved server-side from the Catalog asset - never accepted from the client.
     /// </summary>
     [HttpPost("download-token")]
     [Authorize]
@@ -90,6 +90,7 @@ public class LearningController(ISender mediator) : ControllerBase
 
     /// <summary>
     /// Download asset resource using a valid download token.
+    /// The token is single-use and expires after 15 minutes.
     /// </summary>
     [HttpGet("download/{tokenId:guid}")]
     [AllowAnonymous]
@@ -103,8 +104,35 @@ public class LearningController(ISender mediator) : ControllerBase
             return BadRequest(new { Message = "Download token is invalid or has expired." });
         }
 
-        // Redirect to signed storage URL (S3 / R2 / CDN)
+        // For LocalDiskFileStorage: SignedUrl contains the absolute disk path.
+        // Stream the file directly to the response.
+        // For cloud storage (S3/R2): SignedUrl is a real HTTP URL - redirect instead.
+        if (System.IO.File.Exists(result.SignedUrl))
+        {
+            var contentType = GetContentType(result.FileName ?? result.SignedUrl);
+            var fileName = result.FileName ?? System.IO.Path.GetFileName(result.SignedUrl);
+            return PhysicalFile(result.SignedUrl, contentType, fileName);
+        }
+
+        // Fallback: treat as a redirect URL (cloud CDN / S3 signed URL)
         return Redirect(result.SignedUrl);
+    }
+
+    private static string GetContentType(string fileName)
+    {
+        return System.IO.Path.GetExtension(fileName).ToLowerInvariant() switch
+        {
+            ".pdf" => "application/pdf",
+            ".mp4" => "video/mp4",
+            ".zip" => "application/zip",
+            ".rar" => "application/vnd.rar",
+            ".7z" => "application/x-7z-compressed",
+            ".fbx" => "application/octet-stream",
+            ".obj" => "model/obj",
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            _ => "application/octet-stream"
+        };
     }
 
     /// <summary>

@@ -1,4 +1,4 @@
-namespace Domain.Payments;
+﻿namespace Domain.Payments;
 
 public class Order
 {
@@ -43,6 +43,14 @@ public class Payment
 
     public PaymentGateway Gateway { get; set; }
     public string? GatewayRef { get; set; }
+
+    /// <summary>
+    /// Unique event ID sent by the payment gateway (e.g. PayPal webhook event ID).
+    /// Used for idempotent webhook processing - duplicate events are ignored.
+    /// Max 128 chars. Has a filtered unique index (WHERE GatewayEventId IS NOT NULL).
+    /// </summary>
+    public string? GatewayEventId { get; set; }
+
     public decimal Amount { get; set; }
     public PaymentStatus Status { get; set; } = PaymentStatus.Pending;
     public string? WebhookPayload { get; set; }

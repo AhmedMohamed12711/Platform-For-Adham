@@ -1,4 +1,4 @@
-using System.Net.Http.Headers;
+﻿using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Application.Common.Interfaces;
@@ -244,7 +244,7 @@ public class PayPalPaymentGateway : IPayPalService
     {
         if (string.IsNullOrWhiteSpace(_settings.WebhookId))
         {
-            // SECURITY: WebhookId must be configured. Fail closed — never allow an unverified webhook.
+            // SECURITY: WebhookId must be configured. Fail closed - never allow an unverified webhook.
             _logger.LogWarning("PayPal WebhookId is not configured. Webhook verification failed closed.");
             return false;
         }

@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using Application.Common.Interfaces;
 using Domain.Learning;
@@ -34,25 +34,29 @@ public class MockFileStorage : IFileStorage
 }
 
 /// <summary>
-/// Local disk file storage for Production on shared hosting (MonsterASP).
-/// Stores files in App_Data/storage — outside wwwroot, not publicly accessible.
-/// Returns a URL pointing to the authenticated download endpoint.
+/// Local disk file storage for Production on shared hosting (platformofcourses.runasp.net on MonsterASP.NET).
+/// Stores files in App_Data/storage - outside wwwroot, not publicly accessible via static files.
+///
+/// Download flow (the ONLY way to access assets):
+///   1. POST /api/progress/download-token  - returns a time-limited single-use Guid token
+///   2. GET  /api/progress/download/{tokenId} - validates token and streams the file
+///
+/// GetSignedUrlAsync returns the internal disk path so the streaming endpoint can open the file.
+/// It is NOT a public URL - the LearningController reads StorageKey and streams from disk.
 /// </summary>
 public class LocalDiskFileStorage(IConfiguration configuration, ILogger<LocalDiskFileStorage> logger) : IFileStorage
 {
     private readonly string _basePath = configuration["FileStorage:BasePath"]
         ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage");
 
-    private readonly string _baseUrl = configuration["FileStorage:BaseUrl"]
-        ?? "https://platformofcourses.runasp.net";
-
     public Task<string> GetSignedUrlAsync(string storageKey, TimeSpan expiry, CancellationToken ct = default)
     {
-        // For local disk: return a URL to our authenticated download endpoint
-        // The token system (DbDownloadTokenCache) handles single-use / expiry
-        var url = $"{_baseUrl.TrimEnd('/')}/api/progress/files/{Uri.EscapeDataString(storageKey)}";
-        logger.LogDebug("Generated download URL for key {StorageKey}", storageKey);
-        return Task.FromResult(url);
+        // Returns the absolute disk path - not a public URL.
+        // The download endpoint (GET /api/progress/download/{tokenId}) reads this path
+        // and streams the file content to the authenticated caller.
+        var diskPath = Path.Combine(_basePath, storageKey.Replace('/', Path.DirectorySeparatorChar));
+        logger.LogDebug("Resolved disk path for storage key {StorageKey}: {DiskPath}", storageKey, diskPath);
+        return Task.FromResult(diskPath);
     }
 
     public Task<IReadOnlyList<string>> ListKeysAsync(string prefix, CancellationToken ct = default)

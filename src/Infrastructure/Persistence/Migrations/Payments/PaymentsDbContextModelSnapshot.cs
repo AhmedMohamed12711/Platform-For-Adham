@@ -242,6 +242,10 @@ namespace Infrastructure.Persistence.Migrations.Payments
                     b.Property<int>("Gateway")
                         .HasColumnType("int");
 
+                    b.Property<string>("GatewayEventId")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
                     b.Property<string>("GatewayRef")
                         .HasColumnType("nvarchar(max)");
 
@@ -273,6 +277,10 @@ namespace Infrastructure.Persistence.Migrations.Payments
                         .HasColumnType("nvarchar(max)");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("GatewayEventId")
+                        .IsUnique()
+                        .HasFilter("[GatewayEventId] IS NOT NULL");
 
                     b.HasIndex("IdempotencyKey")
                         .IsUnique()

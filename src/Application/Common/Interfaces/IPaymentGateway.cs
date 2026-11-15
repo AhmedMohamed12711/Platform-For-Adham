@@ -1,4 +1,4 @@
-using Domain.Payments;
+﻿using Domain.Payments;
 
 namespace Application.Common.Interfaces;
 
@@ -53,7 +53,8 @@ public record WebhookVerificationResult(
     string GatewayRef,
     bool IsPaid,
     decimal AmountPaid,
-    string? RawPayload);
+    string? RawPayload,
+    string? EventId = null);  // Unique gateway event ID for idempotent dedup (e.g. PayPal webhook event ID)
 
 public record RefundResult(
     bool Succeeded,

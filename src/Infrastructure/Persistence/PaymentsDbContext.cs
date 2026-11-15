@@ -1,4 +1,4 @@
-using Application.Common.Interfaces;
+﻿using Application.Common.Interfaces;
 using Domain.Payments;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -60,6 +60,9 @@ public class PaymentsDbContext(DbContextOptions<PaymentsDbContext> options)
             b.ToTable("Payments");
             b.HasKey(x => x.Id);
             b.Property(x => x.Amount).HasPrecision(18, 2);
+            b.Property(x => x.GatewayEventId).HasMaxLength(128);
+            // Unique index on GatewayEventId - filtered to ignore NULLs (not all payments have webhook events)
+            b.HasIndex(x => x.GatewayEventId).IsUnique().HasFilter("[GatewayEventId] IS NOT NULL");
             b.HasIndex(x => x.IdempotencyKey).IsUnique().HasFilter("[IdempotencyKey] IS NOT NULL");
             b.HasOne(x => x.Order).WithMany(x => x.Payments).HasForeignKey(x => x.OrderId);
         });

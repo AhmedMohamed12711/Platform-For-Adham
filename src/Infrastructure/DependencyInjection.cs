@@ -67,6 +67,17 @@ public static class DependencyInjection
         }
         services.AddScoped<IDownloadTokenCache, Infrastructure.Storage.DbDownloadTokenCache>();
 
+        // Payment gateway: MockPaymentGateway only in Development.
+        // Other environments get a fail-closed gateway until a real adapter is wired.
+        if (environment?.IsDevelopment() == true)
+        {
+            services.AddScoped<IPaymentGateway, Infrastructure.Payments.MockPaymentGateway>();
+        }
+        else
+        {
+            services.AddScoped<IPaymentGateway, Infrastructure.Payments.RejectAllPaymentGateway>();
+        }
+
         // ASP.NET Core Identity setup
         services.AddSingleton<ILookupNormalizer, UpperInvariantLookupNormalizer>();
 

@@ -1,4 +1,4 @@
-using Application.Common.Interfaces;
+﻿using Application.Common.Interfaces;
 using Domain.Learning;
 using Domain.Payments;
 using FluentValidation;
@@ -10,7 +10,7 @@ namespace Application.Payments.Commands.Webhook;
 
 /// <summary>
 /// Processes payment gateway webhook callbacks.
-/// Idempotent — duplicate webhook calls are safely ignored.
+/// Idempotent - duplicate webhook calls are safely ignored.
 /// </summary>
 public record ProcessWebhookCommand(
     PaymentGateway Gateway,
@@ -47,6 +47,19 @@ public class ProcessWebhookCommandHandler(
             return new WebhookProcessResult(false, "Invalid webhook signature.");
         }
 
+        // GatewayEventId deduplication - check before ANY state access
+        // This prevents double-enrollment even if the same event is delivered multiple times
+        if (!string.IsNullOrWhiteSpace(verification.EventId))
+        {
+            var alreadyProcessed = await paymentsDb.Payments
+                .AnyAsync(p => p.GatewayEventId == verification.EventId, cancellationToken);
+
+            if (alreadyProcessed)
+            {
+                return new WebhookProcessResult(true, "Duplicate webhook event — already processed (idempotent).");
+            }
+        }
+
         // Find the payment record by gateway reference
         var payment = await paymentsDb.Payments
             .FirstOrDefaultAsync(p => p.GatewayRef == verification.GatewayRef, cancellationToken);
@@ -56,10 +69,16 @@ public class ProcessWebhookCommandHandler(
             return new WebhookProcessResult(false, $"Payment with gateway ref '{verification.GatewayRef}' not found.");
         }
 
-        // Idempotency: already processed
+        // Idempotency: already processed (status-based fallback)
         if (payment.Status == PaymentStatus.Succeeded)
         {
             return new WebhookProcessResult(true, "Payment already processed (idempotent).");
+        }
+
+        // Store GatewayEventId to prevent future duplicate processing
+        if (!string.IsNullOrWhiteSpace(verification.EventId))
+        {
+            payment.GatewayEventId = verification.EventId;
         }
 
         // Load the order
@@ -98,7 +117,7 @@ public class ProcessWebhookCommandHandler(
                 $"Amount mismatch: gateway reported {verification.AmountPaid} but order total is {order.TotalAfterCoupon}. Flagged for review.");
         }
 
-        // ─── ATOMIC PAYMENT → ENROLLMENT ───────────────────────────────────────
+        // --- ATOMIC PAYMENT - ENROLLMENT ---------------------------------------
         // Mark paid + grant enrollments + update catalog counters inside ONE
         // shared transaction. A partial failure can never leave the order paid
         // without enrollments, or enrollments granted without a paid order.

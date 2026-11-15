@@ -1,7 +1,8 @@
-using Microsoft.AspNetCore.Authorization;
+﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
 using System.IO;
 
 namespace Api.Controllers;
@@ -9,7 +10,7 @@ namespace Api.Controllers;
 [ApiController]
 [Route("api/uploads")]
 [Authorize]
-public class UploadsController(IWebHostEnvironment env) : ControllerBase
+public class UploadsController(IWebHostEnvironment env, IConfiguration configuration) : ControllerBase
 {
     private static readonly HashSet<string> AllowedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -24,6 +25,7 @@ public class UploadsController(IWebHostEnvironment env) : ControllerBase
 
     /// <summary>
     /// Upload an image (course thumbnail, user avatar, blog image). Max 5MB.
+    /// Images are stored publicly under wwwroot/uploads/images.
     /// </summary>
     [HttpPost("image")]
     [Consumes("multipart/form-data")]
@@ -39,7 +41,7 @@ public class UploadsController(IWebHostEnvironment env) : ControllerBase
         if (!AllowedImageExtensions.Contains(ext))
             return BadRequest(new { message = "Invalid image type. Allowed: JPG, PNG, WEBP, GIF." });
 
-        var webRoot = env.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
+        var webRoot = env.WebRootPath ?? Path.Combine(AppContext.BaseDirectory, "wwwroot");
         var targetDir = Path.Combine(webRoot, "uploads", "images");
         Directory.CreateDirectory(targetDir);
 
@@ -56,7 +58,9 @@ public class UploadsController(IWebHostEnvironment env) : ControllerBase
     }
 
     /// <summary>
-    /// Upload course asset/project file (ZIP, RAR, 3D files, PDF). Max 200MB.
+    /// Upload course asset/project file (ZIP, RAR, 3D files, PDF, MP4). Max 200MB.
+    /// Assets are stored in PRIVATE storage (App_Data/storage) - NOT under wwwroot.
+    /// Access is controlled via authenticated download tokens (/api/progress/download-token).
     /// </summary>
     [HttpPost("asset")]
     [Authorize(Roles = "Instructor,Admin")]
@@ -74,25 +78,29 @@ public class UploadsController(IWebHostEnvironment env) : ControllerBase
         if (!AllowedAssetExtensions.Contains(ext))
             return BadRequest(new { message = $"File format '{ext}' is not supported." });
 
-        var webRoot = env.WebRootPath ?? Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
-        var targetDir = Path.Combine(webRoot, "uploads", "assets");
-        Directory.CreateDirectory(targetDir);
+        // SECURITY: Store assets in private App_Data/storage - never in wwwroot.
+        // Files here are NOT accessible via static file middleware.
+        var basePath = configuration["FileStorage:BasePath"]
+            ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage");
+        Directory.CreateDirectory(basePath);
 
-        var fileName = $"{Guid.NewGuid():N}{ext}";
-        var filePath = Path.Combine(targetDir, fileName);
+        var storageKey = $"assets/{Guid.NewGuid():N}{ext}";
+        var filePath = Path.Combine(basePath, storageKey.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
 
         await using (var stream = new FileStream(filePath, FileMode.Create))
         {
             await file.CopyToAsync(stream, ct);
         }
 
-        var url = $"/uploads/assets/{fileName}";
+        // Return storageKey - this is what gets stored in LessonAsset.StorageKey
+        // and is used by the download token flow (/api/progress/download-token)
         return Ok(new
         {
-            url,
-            storageKey = fileName,
+            storageKey,
             fileName = file.FileName,
-            sizeBytes = file.Length
+            sizeBytes = file.Length,
+            note = "Use POST /api/progress/download-token to generate a time-limited download link."
         });
     }
 }
