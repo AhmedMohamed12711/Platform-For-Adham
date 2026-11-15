@@ -1,0 +1,413 @@
+using Application.Common.Interfaces;
+using Application.Common.Security;
+using Domain.Learning;
+using Domain.Payments;
+using FluentValidation;
+using MediatR;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+
+namespace Application.Payments.Commands.PayPal;
+
+public record CreatePayPalOrderCommand(
+    Guid StudentId,
+    string StudentEmail,
+    string? ReturnUrl = null,
+    string? CancelUrl = null) : IRequest<CreatePayPalOrderResult>;
+
+public record CreatePayPalOrderResult(
+    bool Succeeded,
+    Guid? OrderId,
+    string? PayPalOrderId,
+    string? ApprovalUrl,
+    decimal TotalAfterCoupon,
+    decimal AmountInUsd,
+    string Message,
+    IReadOnlyList<string> Errors)
+{
+    public static CreatePayPalOrderResult Success(
+        Guid orderId,
+        string payPalOrderId,
+        string approvalUrl,
+        decimal totalAfterCoupon,
+        decimal amountInUsd,
+        string msg) =>
+        new(true, orderId, payPalOrderId, approvalUrl, totalAfterCoupon, amountInUsd, msg, []);
+
+    public static CreatePayPalOrderResult Failure(string error) =>
+        new(false, null, null, null, 0, 0, string.Empty, [error]);
+}
+
+public class CreatePayPalOrderCommandValidator : AbstractValidator<CreatePayPalOrderCommand>
+{
+    public CreatePayPalOrderCommandValidator()
+    {
+        RuleFor(x => x.StudentId).NotEmpty();
+        RuleFor(x => x.StudentEmail).NotEmpty().EmailAddress();
+    }
+}
+
+public class CreatePayPalOrderCommandHandler(
+    IPaymentsDbContext paymentsDbContext,
+    ILearningDbContext learningDbContext,
+    ICatalogDbContext catalogDbContext,
+    IPayPalService payPalService,
+    ICurrentUserService? currentUser = null)
+    : IRequestHandler<CreatePayPalOrderCommand, CreatePayPalOrderResult>
+{
+    public async Task<CreatePayPalOrderResult> Handle(CreatePayPalOrderCommand request, CancellationToken cancellationToken)
+    {
+        var studentId = CurrentUserGuard.ResolveUserId(currentUser, request.StudentId, "student");
+
+        var cart = await paymentsDbContext.Carts
+            .Include(c => c.Items)
+            .FirstOrDefaultAsync(c => c.StudentId == studentId, cancellationToken);
+
+        if (cart == null || !cart.Items.Any())
+            return CreatePayPalOrderResult.Failure("Your cart is empty.");
+
+        // Check if student is already enrolled
+        var courseIds = cart.Items.Select(i => i.CourseId).ToList();
+        var alreadyEnrolled = await learningDbContext.Enrollments
+            .Where(e => e.StudentId == studentId && courseIds.Contains(e.CourseId))
+            .Select(e => e.CourseId)
+            .ToListAsync(cancellationToken);
+
+        if (alreadyEnrolled.Any())
+        {
+            var titles = cart.Items
+                .Where(i => alreadyEnrolled.Contains(i.CourseId))
+                .Select(i => i.CourseTitle);
+            return CreatePayPalOrderResult.Failure($"You are already enrolled in: {string.Join(", ", titles)}. Please remove them from your cart.");
+        }
+
+        // Validate published courses from Catalog
+        var catalogCourses = await catalogDbContext.Courses
+            .AsNoTracking()
+            .Where(c => courseIds.Contains(c.Id))
+            .ToDictionaryAsync(c => c.Id, cancellationToken);
+
+        foreach (var item in cart.Items)
+        {
+            if (!catalogCourses.TryGetValue(item.CourseId, out var catCourse))
+                return CreatePayPalOrderResult.Failure($"Course '{item.CourseTitle}' no longer exists.");
+            if (catCourse.Status != Domain.Catalog.CourseStatus.Published)
+                return CreatePayPalOrderResult.Failure($"Course '{catCourse.Title}' is no longer available for purchase.");
+        }
+
+        // Compute subtotal from Catalog prices
+        decimal subTotal = 0;
+        foreach (var item in cart.Items)
+        {
+            var catCourse = catalogCourses[item.CourseId];
+            subTotal += catCourse.DiscountPrice ?? catCourse.Price;
+        }
+
+        var totalAfterCoupon = subTotal;
+        decimal discountAmount = 0;
+        Coupon? coupon = null;
+        string? couponCode = null;
+
+        if (cart.CouponId.HasValue)
+        {
+            coupon = await paymentsDbContext.Coupons.FindAsync([cart.CouponId.Value], cancellationToken);
+            if (coupon == null)
+                return CreatePayPalOrderResult.Failure("Applied coupon no longer exists.");
+
+            var invalidReason = coupon.GetInvalidReason(DateTime.UtcNow);
+            if (invalidReason != null)
+                return CreatePayPalOrderResult.Failure(invalidReason);
+
+            totalAfterCoupon = coupon.ApplyTo(subTotal);
+            discountAmount = subTotal - totalAfterCoupon;
+            couponCode = coupon.Code;
+            coupon.UsedCount++;
+        }
+
+        var order = new Order
+        {
+            StudentId = studentId,
+            StudentEmail = request.StudentEmail,
+            Status = OrderStatus.Pending,
+            TotalBeforeDiscount = subTotal,
+            TotalAfterCoupon = totalAfterCoupon,
+            CouponId = cart.CouponId,
+            CouponCode = couponCode,
+            CouponDiscountAmount = discountAmount,
+            CreatedAt = DateTime.UtcNow
+        };
+
+        foreach (var item in cart.Items)
+        {
+            var catCourse = catalogCourses[item.CourseId];
+            order.Items.Add(new OrderItem
+            {
+                CourseId = item.CourseId,
+                CourseTitle = catCourse.Title,
+                CourseSlug = catCourse.Slug,
+                InstructorName = catCourse.InstructorName,
+                UnitPrice = catCourse.DiscountPrice ?? catCourse.Price
+            });
+        }
+
+        paymentsDbContext.Orders.Add(order);
+
+        // Save order and handle coupon concurrency
+        try
+        {
+            await paymentsDbContext.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return CreatePayPalOrderResult.Failure("Coupon usage changed during checkout. Please try again.");
+        }
+
+        // If coupon made it completely free, auto-complete
+        if (totalAfterCoupon <= 0)
+        {
+            order.Status = OrderStatus.Paid;
+            order.PaidAt = DateTime.UtcNow;
+
+            var freePayment = new Payment
+            {
+                OrderId = order.Id,
+                Gateway = PaymentGateway.PayPal,
+                Amount = 0,
+                Status = PaymentStatus.Succeeded,
+                ProcessedAt = DateTime.UtcNow,
+                IdempotencyKey = $"{order.Id}-Free"
+            };
+            paymentsDbContext.Payments.Add(freePayment);
+
+            foreach (var item in order.Items)
+            {
+                learningDbContext.Enrollments.Add(new Enrollment
+                {
+                    StudentId = studentId,
+                    CourseId = item.CourseId,
+                    CourseTitle = item.CourseTitle,
+                    CourseSlug = item.CourseSlug,
+                    OrderId = order.Id,
+                    Source = EnrollmentSource.CouponFree,
+                    GrantedAt = DateTime.UtcNow
+                });
+            }
+            await learningDbContext.SaveChangesAsync(cancellationToken);
+
+            foreach (var catCourse in catalogCourses.Values)
+            {
+                catCourse.EnrolledStudentsCount++;
+            }
+            await catalogDbContext.SaveChangesAsync(cancellationToken);
+
+            paymentsDbContext.CartItems.RemoveRange(cart.Items.ToList());
+            cart.CouponId = null;
+            cart.UpdatedAt = DateTime.UtcNow;
+            await paymentsDbContext.SaveChangesAsync(cancellationToken);
+
+            return CreatePayPalOrderResult.Success(
+                order.Id, "FREE", string.Empty, 0, 0,
+                "Order completed for free with applied coupon.");
+        }
+
+        // Call PayPal API to create PayPal checkout session
+        var payPalResult = await payPalService.CreateOrderAsync(
+            order.Id,
+            totalAfterCoupon,
+            $"Payment for Order #{order.Id}",
+            request.ReturnUrl,
+            request.CancelUrl,
+            cancellationToken);
+
+        if (!payPalResult.Succeeded || string.IsNullOrWhiteSpace(payPalResult.PayPalOrderId))
+        {
+            return CreatePayPalOrderResult.Failure(payPalResult.Error ?? "Failed to initialize PayPal order.");
+        }
+
+        var payment = new Payment
+        {
+            OrderId = order.Id,
+            Gateway = PaymentGateway.PayPal,
+            GatewayRef = payPalResult.PayPalOrderId,
+            Amount = totalAfterCoupon,
+            Status = PaymentStatus.Pending,
+            IdempotencyKey = $"{order.Id}-{PaymentGateway.PayPal}-{payPalResult.PayPalOrderId}"
+        };
+
+        paymentsDbContext.Payments.Add(payment);
+
+        // Clear cart items now that order is generated
+        paymentsDbContext.CartItems.RemoveRange(cart.Items.ToList());
+        cart.CouponId = null;
+        cart.UpdatedAt = DateTime.UtcNow;
+
+        await paymentsDbContext.SaveChangesAsync(cancellationToken);
+
+        return CreatePayPalOrderResult.Success(
+            order.Id,
+            payPalResult.PayPalOrderId,
+            payPalResult.ApprovalUrl ?? string.Empty,
+            totalAfterCoupon,
+            payPalResult.AmountInUsd,
+            "PayPal order created successfully. Please redirect the student to the approval URL.");
+    }
+}
+
+public record CapturePayPalOrderCommand(string PayPalOrderId, Guid? OrderId = null)
+    : IRequest<CapturePayPalOrderResult>;
+
+public record CapturePayPalOrderResult(
+    bool Succeeded,
+    Guid? OrderId,
+    string? PayPalOrderId,
+    string? CaptureId,
+    string Message,
+    IReadOnlyList<string> Errors)
+{
+    public static CapturePayPalOrderResult Success(Guid orderId, string payPalOrderId, string captureId, string msg) =>
+        new(true, orderId, payPalOrderId, captureId, msg, []);
+
+    public static CapturePayPalOrderResult Failure(string error) =>
+        new(false, null, null, null, string.Empty, [error]);
+}
+
+public class CapturePayPalOrderCommandValidator : AbstractValidator<CapturePayPalOrderCommand>
+{
+    public CapturePayPalOrderCommandValidator()
+    {
+        RuleFor(x => x.PayPalOrderId).NotEmpty();
+    }
+}
+
+public class CapturePayPalOrderCommandHandler(
+    IPaymentsDbContext paymentsDb,
+    ILearningDbContext learningDb,
+    ICatalogDbContext catalogDb,
+    IPayPalService payPalService)
+    : IRequestHandler<CapturePayPalOrderCommand, CapturePayPalOrderResult>
+{
+    public async Task<CapturePayPalOrderResult> Handle(CapturePayPalOrderCommand request, CancellationToken cancellationToken)
+    {
+        // Find payment by GatewayRef (PayPalOrderId)
+        var payment = await paymentsDb.Payments
+            .Include(p => p.Order)
+            .ThenInclude(o => o.Items)
+            .FirstOrDefaultAsync(p => p.GatewayRef == request.PayPalOrderId && p.Gateway == PaymentGateway.PayPal, cancellationToken);
+
+        if (payment == null && request.OrderId.HasValue)
+        {
+            payment = await paymentsDb.Payments
+                .Include(p => p.Order)
+                .ThenInclude(o => o.Items)
+                .FirstOrDefaultAsync(p => p.OrderId == request.OrderId.Value && p.Gateway == PaymentGateway.PayPal, cancellationToken);
+        }
+
+        if (payment == null || payment.Order == null)
+        {
+            return CapturePayPalOrderResult.Failure($"PayPal payment with reference '{request.PayPalOrderId}' was not found.");
+        }
+
+        var order = payment.Order;
+
+        // Idempotency: already paid
+        if (payment.Status == PaymentStatus.Succeeded && order.Status == OrderStatus.Paid)
+        {
+            return CapturePayPalOrderResult.Success(
+                order.Id, request.PayPalOrderId, payment.GatewayRef ?? string.Empty,
+                "Payment was already captured and processed successfully.");
+        }
+
+        // Call PayPal Capture API
+        var captureResult = await payPalService.CaptureOrderAsync(request.PayPalOrderId, cancellationToken);
+        if (!captureResult.Succeeded)
+        {
+            payment.Status = PaymentStatus.Failed;
+            order.Status = OrderStatus.Failed;
+            payment.ProcessedAt = DateTime.UtcNow;
+            await paymentsDb.SaveChangesAsync(cancellationToken);
+
+            return CapturePayPalOrderResult.Failure(captureResult.Error ?? "PayPal payment capture failed.");
+        }
+
+        // Update payment & order
+        order.Status = OrderStatus.Paid;
+        order.PaidAt = DateTime.UtcNow;
+
+        payment.Status = PaymentStatus.Succeeded;
+        payment.ProcessedAt = DateTime.UtcNow;
+        if (!string.IsNullOrWhiteSpace(captureResult.CaptureId))
+        {
+            payment.GatewayRef = captureResult.CaptureId;
+        }
+
+        // Grant enrollments atomically
+        foreach (var item in order.Items)
+        {
+            var alreadyEnrolled = await learningDb.Enrollments
+                .AnyAsync(e => e.StudentId == order.StudentId && e.CourseId == item.CourseId, cancellationToken);
+
+            if (!alreadyEnrolled)
+            {
+                learningDb.Enrollments.Add(new Enrollment
+                {
+                    StudentId = order.StudentId,
+                    CourseId = item.CourseId,
+                    CourseTitle = item.CourseTitle,
+                    CourseSlug = item.CourseSlug,
+                    OrderId = order.Id,
+                    Source = EnrollmentSource.Purchase,
+                    GrantedAt = DateTime.UtcNow
+                });
+            }
+        }
+
+        // Increment enrolled students count
+        var courseIds = order.Items.Select(i => i.CourseId).ToList();
+        var courses = await catalogDb.Courses
+            .Where(c => courseIds.Contains(c.Id))
+            .ToListAsync(cancellationToken);
+
+        foreach (var course in courses)
+        {
+            course.EnrolledStudentsCount++;
+        }
+
+        // Atomic commit across DbContexts
+        var paymentsDatabase = paymentsDb.Database;
+        if (paymentsDatabase.IsRelational() && paymentsDatabase.CurrentTransaction is null)
+        {
+            await using var dbTx = await paymentsDatabase.BeginTransactionAsync(cancellationToken);
+            try
+            {
+                var sharedConnection = paymentsDatabase.GetDbConnection();
+                learningDb.Database.SetDbConnection(sharedConnection);
+                catalogDb.Database.SetDbConnection(sharedConnection);
+                await learningDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
+                await catalogDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
+
+                await paymentsDb.SaveChangesAsync(cancellationToken);
+                await learningDb.SaveChangesAsync(cancellationToken);
+                await catalogDb.SaveChangesAsync(cancellationToken);
+
+                await dbTx.CommitAsync(cancellationToken);
+            }
+            catch
+            {
+                await dbTx.RollbackAsync(cancellationToken);
+                throw;
+            }
+        }
+        else
+        {
+            await paymentsDb.SaveChangesAsync(cancellationToken);
+            await learningDb.SaveChangesAsync(cancellationToken);
+            await catalogDb.SaveChangesAsync(cancellationToken);
+        }
+
+        return CapturePayPalOrderResult.Success(
+            order.Id,
+            request.PayPalOrderId,
+            captureResult.CaptureId ?? request.PayPalOrderId,
+            "PayPal payment captured successfully and course enrollments have been activated.");
+    }
+}

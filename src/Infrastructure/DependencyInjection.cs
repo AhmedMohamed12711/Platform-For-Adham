@@ -77,6 +77,10 @@ public static class DependencyInjection
         // Bind InstaPaySettings
         services.Configure<Application.Payments.Models.InstaPaySettings>(configuration.GetSection(Application.Payments.Models.InstaPaySettings.SectionName));
 
+        // Bind PayPalSettings & Register PayPal Gateway
+        services.Configure<Application.Payments.Models.PayPalSettings>(configuration.GetSection(Application.Payments.Models.PayPalSettings.SectionName));
+        services.AddHttpClient<IPayPalService, Infrastructure.Payments.PayPalPaymentGateway>();
+
         // Register DbContext as IIdentityDbContext + ICmsDbContext
         services.AddScoped<IIdentityDbContext>(provider => provider.GetRequiredService<IdentityDbContext>());
         services.AddScoped<ICmsDbContext>(provider => provider.GetRequiredService<IdentityDbContext>());

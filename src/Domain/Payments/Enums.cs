@@ -26,7 +26,8 @@ public enum PaymentGateway
     Fawry = 1,
     Stripe = 2,
     InstaPay = 3,
-    ManualTransfer = 4
+    ManualTransfer = 4,
+    PayPal = 5
 }
 
 public enum DiscountType

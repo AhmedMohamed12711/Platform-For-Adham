@@ -1,7 +1,7 @@
 # 📚 3D Learning Platform — Complete API Documentation
 
 > **Build Status:** ✅ Build Succeeded (0 Errors)  
-> **Tests:** ✅ 55/55 Passed  
+> **Tests:** ✅ 60/60 Passed  
 > **Architecture:** Modular Monolith — Clean Architecture + CQRS (MediatR)  
 > **Auth:** JWT Bearer + Refresh Token Rotation  
 > **Base URL:** `https://localhost:7xxx/api`
@@ -1225,6 +1225,72 @@ Record a manual InstaPay refund and revoke the enrollments. The administrator mu
 ## 14. Payment verification
 
 Online payment webhooks are disabled. Payments are completed only through InstaPay manual transfer: the student uploads a receipt and an administrator approves or rejects it. The platform emails all administrators after a receipt is submitted, and emails the student after approval or rejection.
+
+---
+
+## 15. PayPal Online Payments
+
+### 15.1 Create PayPal Order
+- **Endpoint:** `POST /api/payments/paypal/create-order`
+- **Auth:** `Bearer Token` (`Student`)
+- **Body (Optional):**
+  ```json
+  {
+    "returnUrl": "https://yourfrontend.com/checkout/success",
+    "cancelUrl": "https://yourfrontend.com/checkout/cancel"
+  }
+  ```
+- **Response (200 OK):**
+  ```json
+  {
+    "orderId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+    "payPalOrderId": "5O190127TN364715T",
+    "approvalUrl": "https://www.sandbox.paypal.com/checkoutnow?token=5O190127TN364715T",
+    "totalAfterCoupon": 1000.0,
+    "amountInUsd": 20.0,
+    "message": "PayPal order created successfully. Please redirect the student to the approval URL."
+  }
+  ```
+
+### 15.2 Capture PayPal Order (Redirect / GET)
+- **Endpoint:** `GET /api/payments/paypal/capture?token={payPalOrderId}&orderId={orderId}`
+- **Auth:** `AllowAnonymous` (invoked by PayPal browser redirect)
+- **Response (200 OK):**
+  ```json
+  {
+    "success": true,
+    "orderId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+    "payPalOrderId": "5O190127TN364715T",
+    "captureId": "11223344AABBCC",
+    "message": "PayPal payment captured successfully and course enrollments have been activated."
+  }
+  ```
+
+### 15.3 Capture PayPal Order (API / POST)
+- **Endpoint:** `POST /api/payments/paypal/capture`
+- **Auth:** `Bearer Token` (`Student`)
+- **Body:**
+  ```json
+  {
+    "payPalOrderId": "5O190127TN364715T",
+    "orderId": "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+  }
+  ```
+- **Response (200 OK):**
+  ```json
+  {
+    "success": true,
+    "orderId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+    "payPalOrderId": "5O190127TN364715T",
+    "captureId": "11223344AABBCC",
+    "message": "PayPal payment captured successfully and course enrollments have been activated."
+  }
+  ```
+
+### 15.4 PayPal Webhook
+- **Endpoint:** `POST /api/payments/webhook/paypal`
+- **Auth:** `AllowAnonymous` (PayPal webhook signature verified automatically)
+- **Events Handled:** `CHECKOUT.ORDER.APPROVED`, `PAYMENT.CAPTURE.COMPLETED`
 
 ---
 
