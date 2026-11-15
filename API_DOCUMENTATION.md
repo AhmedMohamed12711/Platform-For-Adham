@@ -1,7 +1,7 @@
 # 📚 3D Learning Platform — Complete API Documentation
 
 > **Build Status:** ✅ Build Succeeded (0 Errors)  
-> **Tests:** ✅ 60/60 Passed  
+> **Tests:** ✅ 62/62 Passed  
 > **Architecture:** Modular Monolith — Clean Architecture + CQRS (MediatR)  
 > **Auth:** JWT Bearer + Refresh Token Rotation  
 > **Base URL:** `https://localhost:7xxx/api`

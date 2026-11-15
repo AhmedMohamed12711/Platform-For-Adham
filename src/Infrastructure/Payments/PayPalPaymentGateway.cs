@@ -244,8 +244,9 @@ public class PayPalPaymentGateway : IPayPalService
     {
         if (string.IsNullOrWhiteSpace(_settings.WebhookId))
         {
-            // If webhook ID is not yet configured, allow in dev/sandbox
-            return true;
+            // SECURITY: WebhookId must be configured. Fail closed — never allow an unverified webhook.
+            _logger.LogWarning("PayPal WebhookId is not configured. Webhook verification failed closed.");
+            return false;
         }
 
         try

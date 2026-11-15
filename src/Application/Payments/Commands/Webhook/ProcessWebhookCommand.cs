@@ -88,7 +88,8 @@ public class ProcessWebhookCommandHandler(
         }
 
         // Amount reconciliation: compare gateway amount vs order total
-        if (verification.AmountPaid > 0 && verification.AmountPaid != order.TotalAfterCoupon)
+        // SECURITY: Never skip this check even when AmountPaid == 0 (zero-amount events are always suspicious)
+        if (verification.AmountPaid != order.TotalAfterCoupon)
         {
             payment.Status = PaymentStatus.Failed;
             order.Status = OrderStatus.Failed;

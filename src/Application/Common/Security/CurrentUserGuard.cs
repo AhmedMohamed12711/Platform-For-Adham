@@ -10,27 +10,29 @@ public static class CurrentUserGuard
         string userLabel,
         bool allowAdmin = false)
     {
-        var authenticatedUserId = currentUser?.UserId;
-        if (authenticatedUserId is null)
+        // SECURITY: If running within an HTTP request (currentUser is injected) but unauthenticated,
+        // reject immediately. Never accept a spoofed userId from the client.
+        if (currentUser is not null && currentUser.UserId is null)
         {
-            if (requestedUserId == Guid.Empty)
-            {
-                throw new UnauthorizedAccessException($"Authenticated {userLabel} is required.");
-            }
-
-            return requestedUserId;
+            throw new UnauthorizedAccessException($"Authenticated {userLabel} is required.");
         }
 
-        if (allowAdmin && currentUser!.Roles.Contains("Admin", StringComparer.OrdinalIgnoreCase))
+        var authenticatedUserId = currentUser?.UserId ?? requestedUserId;
+        if (authenticatedUserId == Guid.Empty)
         {
-            return requestedUserId == Guid.Empty ? authenticatedUserId.Value : requestedUserId;
+            throw new UnauthorizedAccessException($"Authenticated {userLabel} is required.");
         }
 
-        if (requestedUserId != Guid.Empty && requestedUserId != authenticatedUserId.Value)
+        if (currentUser is not null && allowAdmin && currentUser.Roles.Contains("Admin", StringComparer.OrdinalIgnoreCase))
+        {
+            return requestedUserId == Guid.Empty ? authenticatedUserId : requestedUserId;
+        }
+
+        if (currentUser is not null && requestedUserId != Guid.Empty && requestedUserId != authenticatedUserId)
         {
             throw new UnauthorizedAccessException($"The {userLabel} in the request does not match the authenticated user.");
         }
 
-        return authenticatedUserId.Value;
+        return authenticatedUserId;
     }
 }

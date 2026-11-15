@@ -604,7 +604,7 @@ public class PaymentsTests
         var progressDb = scope.ServiceProvider.GetRequiredService<ILearningProgressDbContext>();
         var catalogDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
         var identityDb = scope.ServiceProvider.GetRequiredService<IIdentityDbContext>();
-        var logger = scope.ServiceProvider.GetRequiredService<ILogger<CertificateIssuingJob>>();
+        var logger = scope.ServiceProvider.GetRequiredService<ILogger<OrderExpiryJob>>();
 
         var order = new Order
         {
@@ -628,14 +628,68 @@ public class PaymentsTests
         paymentsDb.Orders.Add(order);
         await paymentsDb.SaveChangesAsync();
 
-        var job = new CertificateIssuingJob(
-            learningDb, progressDb, catalogDb, identityDb, paymentsDb, null!, logger);
+        var job = new OrderExpiryJob(paymentsDb, logger);
 
         await job.CancelExpiredPendingOrdersAsync();
 
         Assert.Equal(OrderStatus.Cancelled, order.Status);
         Assert.Equal(PaymentStatus.Cancelled, order.Payments.Single().Status);
         Assert.NotNull(order.Payments.Single().ProcessedAt);
+    }
+
+    [Fact]
+    public async Task CancelExpiredPendingOrders_WithCoupon_ShouldDecrementCouponUsedCount()
+    {
+        var sp = BuildServiceProvider(nameof(CancelExpiredPendingOrders_WithCoupon_ShouldDecrementCouponUsedCount));
+        using var scope = sp.CreateScope();
+        var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
+        var logger = scope.ServiceProvider.GetRequiredService<ILogger<OrderExpiryJob>>();
+
+        var coupon = new Coupon
+        {
+            Id = Guid.NewGuid(),
+            Code = "EXPIRYTEST50",
+            DiscountType = DiscountType.Percentage,
+            Value = 50m,
+            UsedCount = 5,
+            MaxUses = 10,
+            ExpiryDate = DateTime.UtcNow.AddDays(7)
+        };
+        paymentsDb.Coupons.Add(coupon);
+
+        var order = new Order
+        {
+            StudentId = Student1,
+            StudentEmail = "student@test.com",
+            Status = OrderStatus.Pending,
+            TotalBeforeDiscount = 100m,
+            TotalAfterCoupon = 50m,
+            CouponId = coupon.Id,
+            CreatedAt = DateTime.UtcNow.AddMinutes(-35),
+            Payments =
+            {
+                new Payment
+                {
+                    Gateway = PaymentGateway.Paymob,
+                    GatewayRef = "GW-OLD-COUPON",
+                    Amount = 50m,
+                    Status = PaymentStatus.Pending
+                }
+            }
+        };
+        paymentsDb.Orders.Add(order);
+        await paymentsDb.SaveChangesAsync();
+
+        var job = new OrderExpiryJob(paymentsDb, logger);
+        await job.CancelExpiredPendingOrdersAsync();
+
+        var updatedCoupon = await paymentsDb.Coupons.FindAsync(coupon.Id);
+        Assert.NotNull(updatedCoupon);
+        Assert.Equal(4, updatedCoupon.UsedCount);
+
+        var updatedOrder = await paymentsDb.Orders.FindAsync(order.Id);
+        Assert.NotNull(updatedOrder);
+        Assert.Equal(OrderStatus.Cancelled, updatedOrder.Status);
     }
 
     [Fact]

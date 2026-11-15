@@ -13,7 +13,6 @@ using Infrastructure.BackgroundJobs;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.OpenApi.Models;
 using Serilog;
-
 Log.Logger = new LoggerConfiguration()
     .WriteTo.Console()
     .CreateBootstrapLogger();
@@ -82,12 +81,14 @@ try
     builder.Services.AddScoped<ICurrentUserService, CurrentUserService>();
 
     builder.Services.AddApplicationServices();
-    builder.Services.AddInfrastructureServices(builder.Configuration);
+    builder.Services.AddInfrastructureServices(builder.Configuration, builder.Environment);
 
     var jwtSecret = builder.Configuration["JwtSettings:Secret"];
-    if (string.IsNullOrWhiteSpace(jwtSecret))
+    if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret == "__JWT_SECRET__" || jwtSecret.Length < 32)
+    {
         throw new InvalidOperationException(
-            "FATAL: JwtSettings:Secret is not configured. Set it via environment variables, user-secrets, or appsettings.Development.json. Never commit secrets to source control.");
+            "FATAL: JwtSettings:Secret is not configured or invalid (must be at least 32 characters and not a placeholder). Set it via environment variables, user-secrets, or GitHub Secrets. Never commit production secrets to source control.");
+    }
 
     var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
     if (string.IsNullOrWhiteSpace(connectionString))
@@ -119,6 +120,13 @@ try
             opt.PermitLimit = 3;
             opt.QueueLimit = 0;
         });
+        // Protect auth endpoints from brute-force attacks
+        options.AddFixedWindowLimiter("AuthLimiter", opt =>
+        {
+            opt.Window = TimeSpan.FromMinutes(1);
+            opt.PermitLimit = 10;
+            opt.QueueLimit = 0;
+        });
     });
 
     builder.Services.AddCors(options =>
@@ -140,9 +148,18 @@ try
                     .AllowAnyMethod()
                     .AllowCredentials();
             }
+            else if (builder.Environment.IsDevelopment())
+            {
+                // Development: allow localhost origins only — still no wildcard with credentials
+                policy.WithOrigins("http://localhost:3000", "http://localhost:5173", "http://localhost:4200", "https://localhost:7001")
+                    .AllowAnyHeader()
+                    .AllowAnyMethod()
+                    .AllowCredentials();
+            }
             else
             {
-                policy.SetIsOriginAllowed(_ => true)
+                // Production with no origins configured: deny all cross-origin requests
+                policy.WithOrigins("https://platformofcourses.runasp.net")
                     .AllowAnyHeader()
                     .AllowAnyMethod()
                     .AllowCredentials();
@@ -160,7 +177,8 @@ try
         job => job.IssueEligibleCertificatesAsync(),
         Cron.Hourly);
 
-    recurringJobs.AddOrUpdate<CertificateIssuingJob>(
+    // Order expiry is now handled by its own dedicated job (not CertificateIssuingJob)
+    recurringJobs.AddOrUpdate<OrderExpiryJob>(
         "pending-order-expiry",
         job => job.CancelExpiredPendingOrdersAsync(),
         "*/5 * * * *");
@@ -177,12 +195,16 @@ try
         };
     });
 
-    app.UseSwagger();
-    app.UseSwaggerUI(c =>
+    // Swagger only in Development — never expose API docs in Production
+    if (app.Environment.IsDevelopment())
     {
-        c.SwaggerEndpoint("/swagger/v1/swagger.json", "3D Learning Platform API v1");
-        c.RoutePrefix = "swagger";
-    });
+        app.UseSwagger();
+        app.UseSwaggerUI(c =>
+        {
+            c.SwaggerEndpoint("/swagger/v1/swagger.json", "3D Learning Platform API v1");
+            c.RoutePrefix = "swagger";
+        });
+    }
 
     app.UseHttpsRedirection();
     app.UseStaticFiles();

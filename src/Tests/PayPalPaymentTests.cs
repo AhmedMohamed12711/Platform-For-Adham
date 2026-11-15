@@ -333,4 +333,20 @@ public class PayPalPaymentTests
         var enrollment = await learningDb.Enrollments.FirstOrDefaultAsync(e => e.StudentId == Student1 && e.CourseId == Course1);
         Assert.Null(enrollment);
     }
+
+    [Fact]
+    public async Task PayPalGateway_MissingWebhookId_ShouldFailClosed()
+    {
+        var settings = Microsoft.Extensions.Options.Options.Create(new PayPalSettings
+        {
+            ClientId = "test-client",
+            ClientSecret = "test-secret",
+            WebhookId = "" // Empty — must fail closed
+        });
+        var logger = Microsoft.Extensions.Logging.Abstractions.NullLogger<Infrastructure.Payments.PayPalPaymentGateway>.Instance;
+        var gateway = new Infrastructure.Payments.PayPalPaymentGateway(new HttpClient(), settings, logger);
+
+        var result = await gateway.VerifyWebhookSignatureAsync("{}", new Dictionary<string, string>());
+        Assert.False(result);
+    }
 }

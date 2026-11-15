@@ -1,6 +1,5 @@
 using Application.Common.Interfaces;
 using Application.Learning.Commands.Certificates;
-using Domain.Payments;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -12,47 +11,78 @@ public class CertificateIssuingJob(
     ILearningProgressDbContext progressDb,
     ICatalogDbContext catalogDb,
     IIdentityDbContext identityDb,
-    IPaymentsDbContext paymentsDb,
     ISender sender,
     ILogger<CertificateIssuingJob> logger)
 {
     public async Task IssueEligibleCertificatesAsync()
     {
         var now = DateTime.UtcNow;
-        var enrollments = await learningDb.Enrollments
-            .AsNoTracking()
-            .Where(e => !e.IsRevoked && (e.ExpiresAt == null || e.ExpiresAt > now))
-            .Where(e => !learningDb.Certificates.Any(c => c.EnrollmentId == e.Id))
-            .ToListAsync();
 
-        foreach (var enrollment in enrollments)
+        // Process in batches of 200 to avoid loading all enrollments at once
+        const int batchSize = 200;
+        int skip = 0;
+        int processed = 0;
+
+        while (true)
         {
-            try
+            var enrollments = await learningDb.Enrollments
+                .AsNoTracking()
+                .Where(e => !e.IsRevoked && (e.ExpiresAt == null || e.ExpiresAt > now))
+                .Where(e => !learningDb.Certificates.Any(c => c.EnrollmentId == e.Id))
+                .OrderBy(e => e.GrantedAt)
+                .Skip(skip)
+                .Take(batchSize)
+                .ToListAsync();
+
+            if (enrollments.Count == 0)
             {
-                if (!await IsCertificateEligibleAsync(enrollment.Id, enrollment.StudentId, enrollment.CourseId))
+                break;
+            }
+
+            foreach (var enrollment in enrollments)
+            {
+                try
                 {
-                    continue;
+                    if (!await IsCertificateEligibleAsync(enrollment.Id, enrollment.StudentId, enrollment.CourseId))
+                    {
+                        continue;
+                    }
+
+                    var studentName = await identityDb.Users
+                        .AsNoTracking()
+                        .Where(u => u.Id == enrollment.StudentId)
+                        .Select(u => string.IsNullOrWhiteSpace(u.FullName) ? u.Email ?? "Student" : u.FullName)
+                        .FirstOrDefaultAsync() ?? "Student";
+
+                    await sender.Send(new IssueCertificateCommand(
+                        enrollment.StudentId,
+                        enrollment.CourseId,
+                        studentName));
+
+                    processed++;
                 }
-
-                var studentName = await identityDb.Users
-                    .AsNoTracking()
-                    .Where(u => u.Id == enrollment.StudentId)
-                    .Select(u => string.IsNullOrWhiteSpace(u.FullName) ? u.Email ?? "Student" : u.FullName)
-                    .FirstOrDefaultAsync() ?? "Student";
-
-                await sender.Send(new IssueCertificateCommand(
-                    enrollment.StudentId,
-                    enrollment.CourseId,
-                    studentName));
+                catch (Exception ex)
+                {
+                    logger.LogError(ex,
+                        "Failed to issue certificate for enrollment {EnrollmentId}, student {StudentId}, course {CourseId}.",
+                        enrollment.Id,
+                        enrollment.StudentId,
+                        enrollment.CourseId);
+                }
             }
-            catch (Exception ex)
+
+            skip += batchSize;
+
+            // If we got fewer than batchSize, we've processed everything
+            if (enrollments.Count < batchSize)
             {
-                logger.LogError(ex,
-                    "Failed to issue certificate for enrollment {EnrollmentId}, student {StudentId}, course {CourseId}.",
-                    enrollment.Id,
-                    enrollment.StudentId,
-                    enrollment.CourseId);
+                break;
             }
+        }
+
+        if (processed > 0)
+        {
+            logger.LogInformation("Issued {Count} certificate(s) in this run.", processed);
         }
     }
 
@@ -72,33 +102,9 @@ public class CertificateIssuingJob(
         }
     }
 
-    public async Task CancelExpiredPendingOrdersAsync()
-    {
-        var cutoff = DateTime.UtcNow.AddMinutes(-30);
-        var orders = await paymentsDb.Orders
-            .Include(o => o.Payments)
-            .Where(o => o.Status == OrderStatus.Pending && o.CreatedAt <= cutoff)
-            .ToListAsync();
-
-        foreach (var order in orders)
-        {
-            order.Status = OrderStatus.Cancelled;
-            foreach (var payment in order.Payments.Where(p => p.Status == PaymentStatus.Pending))
-            {
-                payment.Status = PaymentStatus.Cancelled;
-                payment.ProcessedAt = DateTime.UtcNow;
-            }
-        }
-
-        if (orders.Count > 0)
-        {
-            await paymentsDb.SaveChangesAsync();
-            logger.LogInformation("Cancelled {OrderCount} expired pending order(s).", orders.Count);
-        }
-    }
-
     private async Task<bool> IsCertificateEligibleAsync(Guid enrollmentId, Guid studentId, Guid courseId)
     {
+        // Count lessons in the published course
         var totalLessons = await catalogDb.Lessons
             .AsNoTracking()
             .CountAsync(l => l.Section.CourseId == courseId
@@ -112,6 +118,9 @@ public class CertificateIssuingJob(
         var completedLessons = await progressDb.LessonProgressRecords
             .AsNoTracking()
             .CountAsync(p => p.EnrollmentId == enrollmentId && p.IsCompleted);
+
+        // Clamp: completed cannot exceed total (progress cannot exceed 100%)
+        completedLessons = Math.Min(completedLessons, totalLessons);
 
         if (completedLessons < totalLessons)
         {

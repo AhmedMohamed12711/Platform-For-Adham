@@ -18,9 +18,8 @@ public class ReviewsController(ISender mediator) : ControllerBase
     public async Task<IActionResult> CreateReview(Guid courseId, [FromBody] CreateReviewRequest request)
     {
         var studentId = Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-        var studentName = User.FindFirstValue("name") ?? User.FindFirstValue(ClaimTypes.Email) ?? "Student";
-
-        var command = new CreateReviewCommand(courseId, studentId, studentName, request.Rating, request.Comment);
+        // SECURITY: StudentName is resolved server-side from the user profile — never from the client
+        var command = new CreateReviewCommand(courseId, studentId, request.Rating, request.Comment);
         var reviewId = await mediator.Send(command);
 
         return Ok(new { ReviewId = reviewId, Message = "Review posted successfully." });

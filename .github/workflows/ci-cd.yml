@@ -127,8 +127,8 @@ jobs:
               EnableSsl = $true
             }
             PayPalSettings = @{
-              ClientId = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_CLIENT_ID)) { 'AToDt7Jo6JSTYpshwJjVVe8vHn5phoi8dyFiVve-aX7hhwX_Ty30pMR9LxzKi-FQ9OVUbp4QSKiNLjtR' } else { $env:PAYPAL_CLIENT_ID })
-              ClientSecret = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_CLIENT_SECRET)) { 'ELp2cGSsKiYHGPbz4UAguYRELhiOfT28_DC0kFzfhDdAdAGODGlTk79DuyED3qi1bNEw22HxrzQz7c4C' } else { $env:PAYPAL_CLIENT_SECRET })
+              ClientId = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_CLIENT_ID)) { '' } else { $env:PAYPAL_CLIENT_ID })
+              ClientSecret = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_CLIENT_SECRET)) { '' } else { $env:PAYPAL_CLIENT_SECRET })
               Mode = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_MODE)) { 'Sandbox' } else { $env:PAYPAL_MODE })
               Currency = 'USD'
               EgpToUsdRate = 50.0

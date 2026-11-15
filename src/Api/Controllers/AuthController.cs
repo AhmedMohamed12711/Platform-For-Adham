@@ -28,6 +28,7 @@ public class AuthController(ISender mediator) : ControllerBase
     /// Register a new user (default role: Student).
     /// </summary>
     [HttpPost("register")]
+    [EnableRateLimiting("AuthLimiter")]
     public async Task<IActionResult> Register([FromBody] RegisterCommand command)
     {
         var result = await mediator.Send(command);
@@ -43,6 +44,7 @@ public class AuthController(ISender mediator) : ControllerBase
     /// Authenticate user and receive JWT access token + refresh token.
     /// </summary>
     [HttpPost("login")]
+    [EnableRateLimiting("AuthLimiter")]
     public async Task<IActionResult> Login([FromBody] LoginCommand command)
     {
         var result = await mediator.Send(command);
@@ -58,6 +60,7 @@ public class AuthController(ISender mediator) : ControllerBase
     /// Refresh the access token using a valid refresh token (rotation).
     /// </summary>
     [HttpPost("refresh")]
+    [EnableRateLimiting("AuthLimiter")]
     public async Task<IActionResult> RefreshToken([FromBody] RefreshTokenCommand command)
     {
         var result = await mediator.Send(command);
@@ -105,6 +108,7 @@ public class AuthController(ISender mediator) : ControllerBase
     /// Verify 6-digit OTP code and set new password.
     /// </summary>
     [HttpPost("reset-password")]
+    [EnableRateLimiting("OtpLimiter")]
     public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordCommand command)
     {
         var result = await mediator.Send(command);

@@ -50,8 +50,8 @@ public class GetCourseProgressQueryHandler(
             .Where(p => p.EnrollmentId == enrollment.Id)
             .ToListAsync(cancellationToken);
 
-        var completedCount = progressList.Count(p => p.IsCompleted);
-        double completionPercent = totalLessons > 0 ? Math.Round((double)completedCount / totalLessons * 100, 2) : 0;
+        var completedCount = Math.Min(progressList.Count(p => p.IsCompleted), totalLessons);
+        double completionPercent = totalLessons > 0 ? Math.Clamp(Math.Round((double)completedCount / totalLessons * 100, 2), 0.0, 100.0) : 0;
 
         // Check all quizzes passed
         var courseQuizzes = await learningDb.Quizzes

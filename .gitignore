@@ -7,3 +7,5 @@
 *.pubxml.user
 src/Api/Properties/PublishProfiles/
 src/Api/appsettings.Production.json
+src/Api/App_Data/
+**/wwwroot/uploads/

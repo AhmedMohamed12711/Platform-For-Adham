@@ -19,9 +19,16 @@ public class SmtpEmailSender(
 
         if (string.IsNullOrWhiteSpace(_settings.Password))
         {
-            logger.LogWarning(
-                "SMTP credentials are not configured. Email to {ToEmail} was not sent.",
-                toEmail);
+            // If SMTP is explicitly disabled via config, skip silently
+            if (_settings.Disabled)
+            {
+                logger.LogInformation("SMTP is disabled. Email to {ToEmail} skipped.", toEmail);
+                return;
+            }
+            // Otherwise, log an error — missing credentials is a misconfiguration
+            logger.LogError(
+                "SMTP credentials are not configured. Email to {ToEmail} with subject '{Subject}' was NOT sent. Set EmailSettings:Password.",
+                toEmail, subject);
             return;
         }
 

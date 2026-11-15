@@ -8,8 +8,10 @@ using Infrastructure.BackgroundJobs;
 using Infrastructure.Identity;
 using Infrastructure.Persistence;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -20,7 +22,8 @@ public static class DependencyInjection
 {
     public static IServiceCollection AddInfrastructureServices(
         this IServiceCollection services,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IWebHostEnvironment? environment = null)
     {
         // Bind JwtSettings
         var jwtSettingsSection = configuration.GetSection(JwtSettings.SectionName);
@@ -52,8 +55,16 @@ public static class DependencyInjection
         services.AddScoped<ILearningDbContext>(provider => provider.GetRequiredService<LearningDbContext>());
         services.AddScoped<ILearningProgressDbContext>(provider => provider.GetRequiredService<LearningDbContext>());
 
-        // Storage & Token cache
-        services.AddSingleton<IFileStorage, Infrastructure.Storage.MockFileStorage>();
+        // Storage — MockFileStorage in Development only, LocalDiskFileStorage in Production
+        if (environment?.IsDevelopment() == true)
+        {
+            services.AddSingleton<IFileStorage, Infrastructure.Storage.MockFileStorage>();
+        }
+        else
+        {
+            // Production: LocalDiskFileStorage — files in App_Data/storage (not publicly accessible)
+            services.AddSingleton<IFileStorage, Infrastructure.Storage.LocalDiskFileStorage>();
+        }
         services.AddScoped<IDownloadTokenCache, Infrastructure.Storage.DbDownloadTokenCache>();
 
         // ASP.NET Core Identity setup
@@ -81,8 +92,7 @@ public static class DependencyInjection
         services.Configure<Application.Payments.Models.PayPalSettings>(configuration.GetSection(Application.Payments.Models.PayPalSettings.SectionName));
         services.AddHttpClient<IPayPalService, Infrastructure.Payments.PayPalPaymentGateway>();
 
-        // Register DbContext as IIdentityDbContext + ICmsDbContext
-        services.AddScoped<IIdentityDbContext>(provider => provider.GetRequiredService<IdentityDbContext>());
+        // Register DbContext as ICmsDbContext
         services.AddScoped<ICmsDbContext>(provider => provider.GetRequiredService<IdentityDbContext>());
 
         // Register services
@@ -91,6 +101,7 @@ public static class DependencyInjection
         services.AddScoped<ICertificateGenerator, Infrastructure.Certificates.QuestPdfCertificateGenerator>();
         services.AddScoped<IBackgroundJobScheduler, HangfireBackgroundJobScheduler>();
         services.AddScoped<CertificateIssuingJob>();
+        services.AddScoped<OrderExpiryJob>();
 
         // JWT Authentication
         services.AddAuthentication(options =>
