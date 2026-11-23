@@ -1,10 +1,10 @@
-@Api_HostAddress = http://localhost:5273
-@email = student@example.com
-@password = ChangeMe123!
-@instructorEmail = instructor@example.com
-@instructorPassword = ChangeMe123!
-@adminEmail = admin@example.com
-@adminPassword = ChangeMe123!
+@Api_HostAddress = https://platformofcourses.runasp.net
+@email = student@3dplatform.com
+@password = Student@123456
+@instructorEmail = instructor@3dplatform.com
+@instructorPassword = Instructor@123456
+@adminEmail = admin@3dplatform.com
+@adminPassword = Admin@123456
 
 # Paste tokens and IDs here as you go through the flow. Never commit real values.
 @studentToken = PASTE_STUDENT_TOKEN

@@ -187,5 +187,68 @@ public static class DependencyInjection
                 });
             }
         }
+
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<User>>();
+
+        await EnsureUserAsync(
+            userManager,
+            email: "admin@3dplatform.com",
+            password: "Admin@123456",
+            fullName: "Platform Administrator",
+            role: Roles.Admin,
+            bio: "Head Administrator of the 3D Learning Platform");
+
+        await EnsureUserAsync(
+            userManager,
+            email: "instructor@3dplatform.com",
+            password: "Instructor@123456",
+            fullName: "Platform Instructor",
+            role: Roles.Instructor,
+            bio: "Senior 3D Artist & Architectural Visualization Instructor");
+
+        await EnsureUserAsync(
+            userManager,
+            email: "student@3dplatform.com",
+            password: "Student@123456",
+            fullName: "Platform Student",
+            role: Roles.Student,
+            bio: null);
+    }
+
+    private static async Task EnsureUserAsync(
+        UserManager<User> userManager,
+        string email,
+        string password,
+        string fullName,
+        string role,
+        string? bio)
+    {
+        var user = await userManager.FindByEmailAsync(email);
+        if (user == null)
+        {
+            user = new User
+            {
+                Id = Guid.NewGuid(),
+                UserName = email,
+                Email = email,
+                EmailConfirmed = true,
+                FullName = fullName,
+                Bio = bio,
+                CreatedAt = DateTimeOffset.UtcNow
+            };
+
+            var createResult = await userManager.CreateAsync(user, password);
+            if (createResult.Succeeded)
+            {
+                await userManager.AddToRoleAsync(user, role);
+            }
+        }
+        else
+        {
+            if (!await userManager.IsInRoleAsync(user, role))
+            {
+                await userManager.AddToRoleAsync(user, role);
+            }
+        }
     }
 }
