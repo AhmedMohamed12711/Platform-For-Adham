@@ -18,19 +18,31 @@ public class CertificateIssuingJob(
     {
         var now = DateTime.UtcNow;
 
-        // Process in batches of 200 to avoid loading all enrollments at once
+        // Keyset pagination on (GrantedAt, Id) so issuing certificates mid-loop never shifts offsets
         const int batchSize = 200;
-        int skip = 0;
+        DateTime? lastGrantedAt = null;
+        Guid? lastId = null;
         int processed = 0;
 
         while (true)
         {
-            var enrollments = await learningDb.Enrollments
+            var query = learningDb.Enrollments
                 .AsNoTracking()
                 .Where(e => !e.IsRevoked && (e.ExpiresAt == null || e.ExpiresAt > now))
-                .Where(e => !learningDb.Certificates.Any(c => c.EnrollmentId == e.Id))
+                .Where(e => !learningDb.Certificates.Any(c => c.EnrollmentId == e.Id));
+
+            if (lastGrantedAt.HasValue && lastId.HasValue)
+            {
+                var cursorTime = lastGrantedAt.Value;
+                var cursorId = lastId.Value;
+                query = query.Where(e =>
+                    e.GrantedAt > cursorTime ||
+                    (e.GrantedAt == cursorTime && e.Id.CompareTo(cursorId) > 0));
+            }
+
+            var enrollments = await query
                 .OrderBy(e => e.GrantedAt)
-                .Skip(skip)
+                .ThenBy(e => e.Id)
                 .Take(batchSize)
                 .ToListAsync();
 
@@ -71,7 +83,9 @@ public class CertificateIssuingJob(
                 }
             }
 
-            skip += batchSize;
+            var last = enrollments[^1];
+            lastGrantedAt = last.GrantedAt;
+            lastId = last.Id;
 
             // If we got fewer than batchSize, we've processed everything
             if (enrollments.Count < batchSize)
