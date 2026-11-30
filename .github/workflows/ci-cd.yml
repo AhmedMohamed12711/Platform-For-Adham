@@ -144,6 +144,9 @@ jobs:
             }
             Seed = @{
               EnableDemoUsers = $false
+              # R3: Lock out legacy demo accounts on first deploy.
+              # Set back to $false after confirming the production admin is working.
+              RemoveLegacyDemoUsers = $true
               AdminEmail = $env:ADMIN_EMAIL
               AdminPassword = $env:ADMIN_PASSWORD
             }

@@ -10,6 +10,7 @@ using Application.Common.Interfaces;
 using Application.Learning.Commands.Downloads;
 using Application.Payments.Commands.PayPal;
 using Domain.Catalog;
+using Domain.Identity;
 using Domain.Learning;
 using Domain.Payments;
 using FluentValidation;
@@ -20,6 +21,7 @@ using Infrastructure.Storage;
 using MediatR;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
@@ -487,6 +489,85 @@ public class SystemReadinessAndFeaturesTests
         await cacheService.RemoveAsync("test:key");
         var afterRemove = await cacheService.GetAsync<string>("test:key");
         Assert.Null(afterRemove);
+    }
+
+    // ─── 5. R3: Legacy Demo User Cleanup Tests ───────────────────────────────
+
+    [Fact]
+    public async Task SeedUsersAsync_RemoveLegacyDemoUsers_LocksOutLegacyAndSeedsNewAdmin()
+    {
+        var dbName = $"r3-seed-{Guid.NewGuid():N}";
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDbContext<IdentityDbContext>(o =>
+            o.UseInMemoryDatabase(dbName));
+
+        services.AddIdentityCore<User>(options =>
+        {
+            options.Password.RequireDigit = false;
+            options.Password.RequireLowercase = false;
+            options.Password.RequireUppercase = false;
+            options.Password.RequireNonAlphanumeric = false;
+            options.Password.RequiredLength = 6;
+        })
+        .AddRoles<IdentityRole<Guid>>()
+        .AddEntityFrameworkStores<IdentityDbContext>();
+
+        using var sp = services.BuildServiceProvider();
+        using (var setupScope = sp.CreateScope())
+        {
+            var roleManager = setupScope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
+            foreach (var role in Roles.All)
+            {
+                await roleManager.CreateAsync(new IdentityRole<Guid>
+                {
+                    Id = Guid.NewGuid(),
+                    Name = role,
+                    NormalizedName = role.ToUpperInvariant()
+                });
+            }
+
+            var userManager = setupScope.ServiceProvider.GetRequiredService<UserManager<User>>();
+            var legacyAdmin = new User
+            {
+                Id = Guid.NewGuid(),
+                UserName = "admin@3dplatform.com",
+                Email = "admin@3dplatform.com",
+                EmailConfirmed = true,
+                FullName = "Legacy Admin",
+                CreatedAt = DateTimeOffset.UtcNow
+            };
+            var createResult = await userManager.CreateAsync(legacyAdmin, "LegacyPass123!");
+            Assert.True(createResult.Succeeded);
+            await userManager.AddToRoleAsync(legacyAdmin, Roles.Admin);
+        }
+
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Seed:EnableDemoUsers"] = "false",
+                ["Seed:RemoveLegacyDemoUsers"] = "true",
+                ["Seed:AdminEmail"] = "prod-admin@example.com",
+                ["Seed:AdminPassword"] = "ProdAdmin#2026!"
+            })
+            .Build();
+
+        await Infrastructure.DependencyInjection.SeedUsersAsync(
+            sp,
+            config,
+            new FakeHostEnvironment(Environments.Production));
+
+        using var verifyScope = sp.CreateScope();
+        var vUserManager = verifyScope.ServiceProvider.GetRequiredService<UserManager<User>>();
+
+        var legacy = await vUserManager.FindByEmailAsync("admin@3dplatform.com");
+        Assert.NotNull(legacy);
+        Assert.Equal(DateTimeOffset.MaxValue, legacy.LockoutEnd);
+        Assert.False(await vUserManager.IsInRoleAsync(legacy, Roles.Admin));
+
+        var prodAdmin = await vUserManager.FindByEmailAsync("prod-admin@example.com");
+        Assert.NotNull(prodAdmin);
+        Assert.True(await vUserManager.IsInRoleAsync(prodAdmin, Roles.Admin));
     }
 
     private sealed class FakeInvalidSignaturePayPalService : IPayPalService

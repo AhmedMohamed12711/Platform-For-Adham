@@ -293,6 +293,34 @@ public static class DependencyInjection
             return;
         }
 
+        // R3: Lock out legacy demo accounts on first production deploy
+        var removeLegacyDemoUsers = configuration?.GetValue<bool>("Seed:RemoveLegacyDemoUsers") ?? false;
+        if (removeLegacyDemoUsers && !enableDemoUsers)
+        {
+            var legacyEmails = new[]
+            {
+                "admin@3dplatform.com",
+                "instructor@3dplatform.com",
+                "student@3dplatform.com"
+            };
+            var lockedCount = 0;
+            foreach (var email in legacyEmails)
+            {
+                var legacyUser = await userManager.FindByEmailAsync(email);
+                if (legacyUser is not null && legacyUser.LockoutEnd != DateTimeOffset.MaxValue)
+                {
+                    await userManager.SetLockoutEnabledAsync(legacyUser, true);
+                    await userManager.SetLockoutEndDateAsync(legacyUser, DateTimeOffset.MaxValue);
+                    var roles = await userManager.GetRolesAsync(legacyUser);
+                    if (roles.Count > 0)
+                        await userManager.RemoveFromRolesAsync(legacyUser, roles);
+                    lockedCount++;
+                }
+            }
+            if (lockedCount > 0)
+                logger?.LogWarning("R3: Locked out {Count} legacy demo account(s). Set Seed:RemoveLegacyDemoUsers=false after confirming the production admin is working.", lockedCount);
+        }
+
         // Production / non-demo path: create initial admin from configuration if no admin exists yet
         var existingAdmins = await userManager.GetUsersInRoleAsync(Roles.Admin);
         if (existingAdmins.Count > 0)
