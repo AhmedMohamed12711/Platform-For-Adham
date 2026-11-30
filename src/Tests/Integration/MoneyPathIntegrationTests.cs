@@ -307,6 +307,7 @@ public sealed class SqlServerFixture : IAsyncLifetime
 {
     private MsSqlContainer? _container;
     private string _connectionString = string.Empty;
+    public string ConnectionString => _connectionString;
 
     public async Task InitializeAsync()
     {

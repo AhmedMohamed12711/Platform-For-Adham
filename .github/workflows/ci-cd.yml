@@ -196,6 +196,45 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
+      - name: Backup production database
+        shell: pwsh
+        run: |
+          $backupFile = Join-Path $env:RUNNER_TEMP 'backup-before-migrate.bacpac'
+          $sqlPackage = Get-Command sqlpackage -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $sqlPackage) {
+            $sqlPackage = Get-ChildItem 'C:\Program Files\Microsoft SQL Server' -Filter 'SqlPackage.exe' -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $sqlPackage) {
+            dotnet tool install -g microsoft.sqlpackage
+            $sqlPackage = "$env:USERPROFILE\.dotnet\tools\sqlpackage.exe"
+          }
+          & $sqlPackage /Action:Export /SourceConnectionString:"$env:MONOSTAR_CONNECTION_STRING" /TargetFile:$backupFile
+          if ($LASTEXITCODE -ne 0) {
+            throw "Database backup failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Upload database backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-before-migrate
+          path: ${{ runner.temp }}\backup-before-migrate.bacpac
+          retention-days: 14
+
+      - name: Run database migrations
+        shell: pwsh
+        env:
+          ConnectionStrings__DefaultConnection: ${{ secrets.MONOSTAR_CONNECTION_STRING }}
+          JwtSettings__Secret: ${{ secrets.JWT_SECRET }}
+          ASPNETCORE_ENVIRONMENT: Production
+        run: |
+          $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
+          $apiDll = Join-Path $publishDirectory 'Api.dll'
+          dotnet "$apiDll" --migrate
+          if ($LASTEXITCODE -ne 0) {
+            throw "Database migration failed with exit code $LASTEXITCODE."
+          }
+
       - name: Deploy
         shell: pwsh
         run: |
