@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Claims;
 using System.Text.Json;
+using Application.Common.Exceptions;
 using FluentValidation;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -87,6 +88,7 @@ public class ExceptionHandlingMiddleware(
 
         context.Response.Clear();
         context.Response.StatusCode = problemDetails.Status ?? StatusCodes.Status500InternalServerError;
+        context.Response.Headers["X-Trace-Id"] = traceId;
 
         await context.Response.WriteAsJsonAsync(
             problemDetails,
@@ -167,11 +169,18 @@ public class ExceptionHandlingMiddleware(
                 Detail = "A database constraint prevented saving the changes. Please check for duplicate or invalid references."
             },
 
-            InvalidOperationException invalidOpEx => new ProblemDetails
+            ConflictException conflictEx => new ProblemDetails
             {
                 Status = StatusCodes.Status409Conflict,
                 Title = "Conflict",
-                Detail = invalidOpEx.Message
+                Detail = conflictEx.Message
+            },
+
+            InvalidOperationException => new ProblemDetails
+            {
+                Status = StatusCodes.Status500InternalServerError,
+                Title = "Internal Server Error",
+                Detail = "An unexpected error occurred. Please try again later."
             },
 
             TimeoutException or TaskCanceledException => new ProblemDetails

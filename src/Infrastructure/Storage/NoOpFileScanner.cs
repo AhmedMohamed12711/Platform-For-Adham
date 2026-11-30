@@ -10,3 +10,4 @@ public class NoOpFileScanner : IFileScanner
     public Task<FileScanResult> ScanAsync(Stream content, string fileName, CancellationToken cancellationToken = default)
         => Task.FromResult(new FileScanResult(true));
 }
+

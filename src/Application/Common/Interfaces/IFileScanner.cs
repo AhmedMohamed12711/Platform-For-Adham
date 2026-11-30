@@ -10,3 +10,4 @@ public interface IFileScanner
 {
     Task<FileScanResult> ScanAsync(Stream content, string fileName, CancellationToken cancellationToken = default);
 }
+

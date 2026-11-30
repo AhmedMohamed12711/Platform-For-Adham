@@ -387,7 +387,8 @@ public class SystemReadinessAndFeaturesTests
     [InlineData("unauthorized", 403)]
     [InlineData("notfound", 404)]
     [InlineData("concurrency", 409)]
-    [InlineData("invalidop", 409)]
+    [InlineData("conflict", 409)]
+    [InlineData("invalidop", 500)]
     [InlineData("http", 502)]
     [InlineData("timeout", 504)]
     [InlineData("unknown", 500)]
@@ -400,7 +401,8 @@ public class SystemReadinessAndFeaturesTests
             "unauthorized" => new UnauthorizedAccessException("Forbidden"),
             "notfound" => new KeyNotFoundException("Missing"),
             "concurrency" => new DbUpdateConcurrencyException("Concurrency"),
-            "invalidop" => new InvalidOperationException("Conflict"),
+            "conflict" => new Application.Common.Exceptions.ConflictException("Conflict"),
+            "invalidop" => new InvalidOperationException("Internal invalid state"),
             "http" => new HttpRequestException("Upstream error"),
             "timeout" => new TimeoutException("Timed out"),
             _ => new Exception("Sensitive internal error")
@@ -418,6 +420,7 @@ public class SystemReadinessAndFeaturesTests
 
         Assert.Equal(expectedStatus, context.Response.StatusCode);
         Assert.StartsWith("application/problem+json", context.Response.ContentType);
+        Assert.True(context.Response.Headers.ContainsKey("X-Trace-Id"));
 
         context.Response.Body.Position = 0;
         var body = await new StreamReader(context.Response.Body).ReadToEndAsync();
