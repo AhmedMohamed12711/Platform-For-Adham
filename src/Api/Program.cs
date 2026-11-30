@@ -301,6 +301,13 @@ try
         context.Response.Headers.TryAdd("X-Frame-Options", "DENY");
         context.Response.Headers.TryAdd("Referrer-Policy", "strict-origin-when-cross-origin");
         context.Response.Headers.TryAdd("X-Permitted-Cross-Domain-Policies", "none");
+
+        var path = context.Request.Path;
+        if (!path.StartsWithSegments("/swagger") && !path.StartsWithSegments("/hangfire"))
+        {
+            context.Response.Headers.TryAdd("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+        }
+
         await next();
     });
 
@@ -338,6 +345,11 @@ try
             c.SwaggerEndpoint("/swagger/v1/swagger.json", "3D Learning Platform API v1");
             c.RoutePrefix = "swagger";
         });
+    }
+
+    if (!app.Environment.IsDevelopment())
+    {
+        app.UseHsts();
     }
 
     app.UseHttpsRedirection();
