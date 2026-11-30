@@ -224,6 +224,34 @@ jobs:
           path: ${{ runner.temp }}\backup-before-migrate.bacpac
           retention-days: 14
 
+      - name: Backup uploaded files
+        shell: pwsh
+        run: |
+          $msDeploy = 'C:\Program Files\IIS\Microsoft Web Deploy V3\msdeploy.exe'
+          if (-not (Test-Path $msDeploy)) {
+            throw 'Web Deploy installation was not found.'
+          }
+          $serviceUrl = "https://$($env:MONOSTAR_PUBLISH_HOST):8172/msdeploy.axd?site=$($env:MONOSTAR_SITE_NAME)"
+          $backupDir = Join-Path $env:RUNNER_TEMP 'uploads-backup'
+          New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+          foreach ($rel in @('App_Data\storage', 'wwwroot\uploads')) {
+            $src = "-source:contentPath=$($env:MONOSTAR_SITE_NAME)/$($rel -replace '\\','/'),computerName=$serviceUrl,userName=$($env:MONOSTAR_USERNAME),password=$($env:MONOSTAR_PASSWORD),authType=Basic"
+            $dst = "-dest:contentPath=$(Join-Path $backupDir ($rel -replace '\\','_'))"
+            $output = & $msDeploy -verb:sync $src $dst -allowUntrusted 2>&1
+            $outputText = ($output | Out-String)
+            if ($LASTEXITCODE -ne 0) {
+              if ($outputText -match 'does not exist|not found|ERROR_FILE_NOT_FOUND|Cannot find') {
+                Write-Host "Storage folder '$rel' does not exist on server yet. Skipping backup for '$rel'."
+              }
+              else {
+                throw "Uploads backup failed for $rel (exit $LASTEXITCODE): $outputText"
+              }
+            }
+            else {
+              Write-Host "Backed up '$rel' to runner temp directory."
+            }
+          }
+
       - name: Run database migrations
         shell: pwsh
         env:
@@ -236,6 +264,45 @@ jobs:
           dotnet "$apiDll" --migrate
           if ($LASTEXITCODE -ne 0) {
             throw "Database migration failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Dry run deploy (verify skip rules)
+        shell: pwsh
+        run: |
+          $msDeploy = 'C:\Program Files\IIS\Microsoft Web Deploy V3\msdeploy.exe'
+          if (-not (Test-Path $msDeploy)) {
+            throw 'Web Deploy installation was not found.'
+          }
+
+          $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
+          $serviceUrl = "https://$($env:MONOSTAR_PUBLISH_HOST):8172/msdeploy.axd?site=$($env:MONOSTAR_SITE_NAME)"
+          $source = "-source:contentPath='$publishDirectory'"
+          $destination = "-dest:contentPath=$($env:MONOSTAR_SITE_NAME),computerName=$serviceUrl,userName=$($env:MONOSTAR_USERNAME),password=$($env:MONOSTAR_PASSWORD),authType=Basic"
+
+          $argList = @(
+            "-verb:sync",
+            $source,
+            $destination,
+            "-enableRule:AppOffline",
+            "-allowUntrusted",
+            "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\App_Data($|\\.*)",
+            "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\App_Data\\.*",
+            "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\wwwroot\\uploads($|\\.*)",
+            "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\wwwroot\\uploads\\.*",
+            "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\logs($|\\.*)",
+            "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\logs\\.*",
+            "-whatif"
+          )
+
+          $dryOutput = & $msDeploy @argList 2>&1
+          $dryOutput | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Dry run deploy failed with exit code $LASTEXITCODE."
+          }
+
+          $unsafeDeletes = $dryOutput | Where-Object { $_ -match 'Deleting (filePath|dirPath).*\\(App_Data|wwwroot\\uploads)' }
+          if ($unsafeDeletes) {
+            throw "ABORTING DEPLOY: msdeploy dry-run would delete uploaded files:`n$($unsafeDeletes -join "`n")"
           }
 
       - name: Deploy
@@ -256,12 +323,19 @@ jobs:
             $source,
             $destination,
             "-enableRule:AppOffline",
-            "-allowUntrusted"
+            "-allowUntrusted",
+            # Never delete user uploads or runtime logs on the server.
+            "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\App_Data($|\\.*)",
+            "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\App_Data\\.*",
+            "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\wwwroot\\uploads($|\\.*)",
+            "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\wwwroot\\uploads\\.*",
+            "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\logs($|\\.*)",
+            "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\logs\\.*"
           )
 
-          $process = Start-Process -FilePath $msDeploy -ArgumentList $argList -NoNewWindow -Wait -PassThru
-          if ($process.ExitCode -ne 0) {
-            exit $process.ExitCode
+          & $msDeploy @argList
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
           }
 
       - name: Smoke test - liveness

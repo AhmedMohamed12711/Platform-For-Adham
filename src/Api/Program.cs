@@ -11,6 +11,7 @@ using Hangfire;
 using Hangfire.SqlServer;
 using Infrastructure;
 using Infrastructure.BackgroundJobs;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.OpenApi.Models;
 using Serilog;
@@ -75,6 +76,11 @@ try
             outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [{SourceContext}] {Message:lj} {Properties:j}{NewLine}{Exception}"));
 
     builder.Services.AddControllers();
+    builder.Services.Configure<FormOptions>(o =>
+    {
+        o.MultipartBodyLengthLimit = 524_288_000; // 500 MB, keep in sync with UploadsController
+        o.ValueLengthLimit = int.MaxValue;
+    });
     builder.Services.AddResponseCompression(options =>
     {
         options.EnableForHttps = true;
@@ -261,6 +267,10 @@ try
 
     if (!app.Environment.IsDevelopment())
     {
+        var storageBasePath = Infrastructure.Storage.StoragePaths.ResolveBasePath(builder.Configuration);
+        var startupLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
+        Infrastructure.Storage.StoragePaths.EnsureWritable(storageBasePath, startupLogger);
+
         var payPalWebhookId = builder.Configuration["PayPalSettings:WebhookId"];
         if (string.IsNullOrWhiteSpace(payPalWebhookId))
         {

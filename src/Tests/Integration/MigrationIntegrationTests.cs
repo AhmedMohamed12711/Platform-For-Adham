@@ -45,7 +45,7 @@ public class MigrationIntegrationTests(SqlServerFixture fixture)
         var pending = await paymentsDb.Database.GetPendingMigrationsAsync();
         Assert.Empty(pending);
 
-        // Verify AddPaymentsPerformanceIndexes indexes exist on SQL Server
+        // Verify AddPaymentsPerformanceIndexes & AddUploadQuotaUsage indexes exist on SQL Server
         var indexCount = await paymentsDb.Database
             .SqlQueryRaw<int>(
                 """
@@ -54,11 +54,12 @@ public class MigrationIntegrationTests(SqlServerFixture fixture)
                 WHERE name IN (
                     'IX_Orders_Status_CreatedAt',
                     'IX_Payments_GatewayRef_Gateway',
-                    'IX_Payments_GatewayEventId'
+                    'IX_Payments_GatewayEventId',
+                    'IX_UploadQuotaUsages_UserId_DayUtc'
                 )
                 """)
             .SingleAsync();
 
-        Assert.Equal(3, indexCount);
+        Assert.Equal(4, indexCount);
     }
 }

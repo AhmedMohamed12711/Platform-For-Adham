@@ -351,6 +351,42 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
             e => e.StudentId == studentId && e.CourseId == courseId);
         Assert.Equal(1, count);
     }
+
+    /// <summary>
+    /// Atomic SQL quota check: two parallel uploads racing for the remaining daily quota
+    /// must allow at most one to succeed and never exceed the daily limit.
+    /// </summary>
+    [Fact]
+    public async Task UploadQuota_ConcurrentRequests_AtomicSqlUpdateNeverExceedsLimit()
+    {
+        var userId = Guid.NewGuid();
+        const long dailyLimit = 100L * 1024 * 1024; // 100 MB
+        const long uploadSize = 60L * 1024 * 1024;  // 60 MB each -> 120 MB total
+
+        var barrier = new SemaphoreSlim(0, 2);
+
+        async Task<string?> RunQuotaAttemptAsync()
+        {
+            using var scope = _sp!.CreateScope();
+            var catalogDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+            var svc = new Infrastructure.Storage.SqlUploadQuotaService(catalogDb);
+            await barrier.WaitAsync();
+            return await svc.TryConsumeAsync(userId, uploadSize, dailyLimit);
+        }
+
+        var t1 = Task.Run(RunQuotaAttemptAsync);
+        var t2 = Task.Run(RunQuotaAttemptAsync);
+        barrier.Release(2);
+
+        var results = await Task.WhenAll(t1, t2);
+        Assert.Single(results, r => r is null);
+        Assert.Single(results, r => r is not null);
+
+        using var verifyScope = _sp!.CreateScope();
+        var cDb = verifyScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+        var row = await cDb.UploadQuotaUsages.FirstAsync(x => x.UserId == userId);
+        Assert.Equal(uploadSize, row.BytesUsed);
+    }
 }
 
 // ─── Shared Fixture & Collection ───────────────────────────────────────────────

@@ -46,8 +46,7 @@ public class MockFileStorage : IFileStorage
 /// </summary>
 public class LocalDiskFileStorage(IConfiguration configuration, ILogger<LocalDiskFileStorage> logger) : IFileStorage
 {
-    private readonly string _basePath = configuration["FileStorage:BasePath"]
-        ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage");
+    private readonly string _basePath = StoragePaths.ResolveBasePath(configuration);
 
     public Task<string> GetSignedUrlAsync(string storageKey, TimeSpan expiry, CancellationToken ct = default)
     {

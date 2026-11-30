@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Security.Claims;
 using Application.Common.Interfaces;
+using Infrastructure.Storage;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -17,7 +18,8 @@ public class UploadsController(
     IWebHostEnvironment env,
     IConfiguration configuration,
     IFileScanner? fileScanner = null,
-    ICacheService? cacheService = null) : ControllerBase
+    ICacheService? cacheService = null,
+    IUploadQuotaService? uploadQuotaService = null) : ControllerBase
 {
     private const int MaxZipEntries = 10_000;
     private const long DefaultMaxUncompressedZipBytes = 2L * 1024 * 1024 * 1024; // 2 GB
@@ -58,7 +60,7 @@ public class UploadsController(
         if (!AllowedImageExtensions.Contains(ext))
             return BadRequest(new { message = "Invalid image type. Allowed: JPG, PNG, WEBP, GIF." });
 
-        var quotaError = await CheckAndIncrementDailyQuotaAsync(file.Length, ct);
+        var quotaError = await CheckQuotaAsync(file.Length, ct);
         if (quotaError != null)
             return StatusCode(StatusCodes.Status429TooManyRequests, new { message = quotaError });
 
@@ -87,6 +89,10 @@ public class UploadsController(
             await stream.CopyToAsync(target, ct);
         }
 
+        var consumeError = await ConsumeQuotaOrDeleteFileAsync(file.Length, filePath, ct);
+        if (consumeError != null)
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = consumeError });
+
         var url = $"/uploads/images/{fileName}";
         return Ok(new { url, fileName = file.FileName, sizeBytes = file.Length });
     }
@@ -99,6 +105,7 @@ public class UploadsController(
     [HttpPost("asset")]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(209715200)] // 200 MB
+    [RequestFormLimits(MultipartBodyLengthLimit = 209715200)]
     [EnableRateLimiting("UploadLimiter")]
     public async Task<IActionResult> UploadAsset(IFormFile file, CancellationToken ct)
     {
@@ -112,7 +119,7 @@ public class UploadsController(
         if (!AllowedAssetExtensions.Contains(ext))
             return BadRequest(new { message = $"File format '{ext}' is not supported." });
 
-        var quotaError = await CheckAndIncrementDailyQuotaAsync(file.Length, ct);
+        var quotaError = await CheckQuotaAsync(file.Length, ct);
         if (quotaError != null)
             return StatusCode(StatusCodes.Status429TooManyRequests, new { message = quotaError });
 
@@ -136,8 +143,7 @@ public class UploadsController(
                 return BadRequest(new { message = $"File rejected by security scanner ({scan.ThreatName ?? "threat detected"})." });
         }
 
-        var basePath = configuration["FileStorage:BasePath"]
-            ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage");
+        var basePath = StoragePaths.ResolveBasePath(configuration);
         Directory.CreateDirectory(basePath);
 
         var storageKey = $"assets/{Guid.NewGuid():N}{ext}";
@@ -149,6 +155,10 @@ public class UploadsController(
         {
             await stream.CopyToAsync(target, ct);
         }
+
+        var consumeError = await ConsumeQuotaOrDeleteFileAsync(file.Length, filePath, ct);
+        if (consumeError != null)
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = consumeError });
 
         return Ok(new
         {
@@ -167,6 +177,7 @@ public class UploadsController(
     [HttpPost("scene")]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(524288000)] // 500 MB
+    [RequestFormLimits(MultipartBodyLengthLimit = 524288000)]
     [EnableRateLimiting("UploadLimiter")]
     public async Task<IActionResult> UploadScene(IFormFile file, CancellationToken ct)
     {
@@ -180,7 +191,7 @@ public class UploadsController(
         if (!AllowedSceneExtensions.Contains(ext))
             return BadRequest(new { message = $"Invalid scene file format '{ext}'. Only .zip and .rar archives are allowed." });
 
-        var quotaError = await CheckAndIncrementDailyQuotaAsync(file.Length, ct);
+        var quotaError = await CheckQuotaAsync(file.Length, ct);
         if (quotaError != null)
             return StatusCode(StatusCodes.Status429TooManyRequests, new { message = quotaError });
 
@@ -204,8 +215,7 @@ public class UploadsController(
                 return BadRequest(new { message = $"File rejected by security scanner ({scan.ThreatName ?? "threat detected"})." });
         }
 
-        var basePath = configuration["FileStorage:BasePath"]
-            ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage");
+        var basePath = StoragePaths.ResolveBasePath(configuration);
         Directory.CreateDirectory(basePath);
 
         var storageKey = $"scenes/{Guid.NewGuid():N}{ext}";
@@ -218,6 +228,10 @@ public class UploadsController(
             await stream.CopyToAsync(target, ct);
         }
 
+        var consumeError = await ConsumeQuotaOrDeleteFileAsync(file.Length, filePath, ct);
+        if (consumeError != null)
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = consumeError });
+
         return Ok(new
         {
             storageKey,
@@ -227,26 +241,61 @@ public class UploadsController(
         });
     }
 
-    private async Task<string?> CheckAndIncrementDailyQuotaAsync(long bytes, CancellationToken ct)
+    private async Task<string?> CheckQuotaAsync(long bytes, CancellationToken ct)
     {
-        if (cacheService == null)
-            return null;
-
-        var userId = User?.FindFirstValue(ClaimTypes.NameIdentifier);
-        if (string.IsNullOrWhiteSpace(userId))
+        var userIdRaw = User?.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrWhiteSpace(userIdRaw))
             return null;
 
         var quotaLimit = configuration.GetValue<long?>("Uploads:DailyQuotaBytes") ?? DefaultDailyQuotaBytes;
         if (quotaLimit <= 0)
             return null;
 
-        var key = $"v1:upload-quota:{userId}:{DateTime.UtcNow:yyyyMMdd}";
-        var current = await cacheService.GetAsync<long?>(key, ct) ?? 0L;
-        if (current + bytes > quotaLimit)
-            return $"Daily upload quota ({quotaLimit / (1024 * 1024)} MB) exceeded.";
+        if (uploadQuotaService != null && Guid.TryParse(userIdRaw, out var userId))
+            return await uploadQuotaService.CheckRemainingAsync(userId, bytes, quotaLimit, ct);
 
-        await cacheService.SetAsync(key, current + bytes, TimeSpan.FromDays(1), ct);
+        if (cacheService != null)
+        {
+            var key = $"v1:upload-quota:{userIdRaw}:{DateTime.UtcNow:yyyyMMdd}";
+            var current = await cacheService.GetAsync<long?>(key, ct) ?? 0L;
+            if (current + bytes > quotaLimit)
+                return $"Daily upload quota ({quotaLimit / (1024 * 1024)} MB) exceeded.";
+        }
+
         return null;
+    }
+
+    private async Task<string?> ConsumeQuotaOrDeleteFileAsync(long bytes, string savedFilePath, CancellationToken ct)
+    {
+        var userIdRaw = User?.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrWhiteSpace(userIdRaw))
+            return null;
+
+        var quotaLimit = configuration.GetValue<long?>("Uploads:DailyQuotaBytes") ?? DefaultDailyQuotaBytes;
+        if (quotaLimit <= 0)
+            return null;
+
+        string? error = null;
+        if (uploadQuotaService != null && Guid.TryParse(userIdRaw, out var userId))
+        {
+            error = await uploadQuotaService.TryConsumeAsync(userId, bytes, quotaLimit, ct);
+        }
+        else if (cacheService != null)
+        {
+            var key = $"v1:upload-quota:{userIdRaw}:{DateTime.UtcNow:yyyyMMdd}";
+            var current = await cacheService.GetAsync<long?>(key, ct) ?? 0L;
+            if (current + bytes > quotaLimit)
+                error = $"Daily upload quota ({quotaLimit / (1024 * 1024)} MB) exceeded.";
+            else
+                await cacheService.SetAsync(key, current + bytes, TimeSpan.FromDays(1), ct);
+        }
+
+        if (error != null && System.IO.File.Exists(savedFilePath))
+        {
+            try { System.IO.File.Delete(savedFilePath); } catch { /* best-effort cleanup */ }
+        }
+
+        return error;
     }
 
     private static async Task<bool> HasValidMagicBytesAsync(Stream stream, string ext, CancellationToken ct)

@@ -1,0 +1,207 @@
+# Fix: deploys must never delete uploaded files (and make 500 MB uploads work)
+
+Repo: https://github.com/AhmedMohamed12711/Platform-For-Adham
+Based on origin/main HEAD `75a90c6`. Line numbers below refer to that commit. Re-check them if the file moved.
+
+## 0. Problem
+
+`.github/workflows/ci-cd.yml:241-265` (step "Deploy") runs:
+
+```
+msdeploy -verb:sync -source:contentPath=<publish> -dest:contentPath=<site> -enableRule:AppOffline -allowUntrusted
+```
+
+`-verb:sync` makes the destination match the source. Any file on the server that is not in the publish folder is DELETED. Uploaded files live inside the site folder, so the next deploy can wipe them:
+
+| What | Where it is written | Code |
+|---|---|---|
+| Course zip/rar (scenes) | `{site}/App_Data/storage/scenes/*` | `src/Api/Controllers/UploadsController.cs:139-141` (asset), `:207-209` (scene) |
+| Assets | `{site}/App_Data/storage/assets/*` | `UploadsController.cs:139-145` |
+| Images (public) | `{site}/wwwroot/uploads/images/*` | `UploadsController.cs:77-78` |
+| Reading files back | same base path | `src/Infrastructure/Storage/StorageServices.cs:49-50` (`LocalDiskFileStorage`) |
+
+Nothing sets `FileStorage:BasePath` in CI. The production `appsettings.Production.json` block is built in `ci-cd.yml:134-181` and has no `FileStorage` key. So everything uses the defaults above, inside the site folder.
+
+Host evidence: `MONOSTAR_*` secrets, `runasp.net` / `siteasp.net` domains (`ci-cd.yml:138-143`, `:250`), IIS + Web Deploy on port 8172, `web.config` with `AspNetCoreModuleV2` OutOfProcess (`src/Api/web.config`). This is Windows shared hosting (MonsterASP.NET / runasp.net). Assume: you can NOT write outside your site folder, you can NOT edit machine-level IIS settings, and Web Deploy runs with your site credentials.
+
+## 1. Chosen approach
+
+Do both layers, in this order of importance:
+
+1. **Protect uploads in msdeploy with skip rules that block DELETE only** (primary fix, works on shared hosting).
+2. **Keep the storage path configurable** via `FileStorage:BasePath`, default unchanged. Do NOT point it outside the site folder unless the host panel confirms a writable path outside it. On runasp.net the site root is normally the only writable area, so the default `App_Data/storage` stays, protected by skip rules.
+3. **Back up the uploaded files**, not only the DB.
+
+Why not only `-enableRule:DoNotDeleteRule`? It disables ALL deletes, so old DLLs and removed files pile up in the site folder and can cause stale-assembly bugs. Use it only as a temporary emergency fallback. The targeted skip rules below are more correct.
+
+## 2. Change A: msdeploy skip rules (`ci-cd.yml`, Deploy step, lines ~254-260)
+
+Replace the `$argList` block with:
+
+```powershell
+$argList = @(
+  "-verb:sync",
+  $source,
+  $destination,
+  "-enableRule:AppOffline",
+  "-allowUntrusted",
+  # Never delete user uploads on the server. skipAction=Delete means files that exist
+  # only on the server are left alone. Files from the publish folder still overwrite normally.
+  "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\App_Data($|\\.*)",
+  "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\App_Data\\.*",
+  "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\wwwroot\\uploads($|\\.*)",
+  "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\wwwroot\\uploads\\.*",
+  # logs folder written by the app (stdout log)
+  "-skip:skipAction=Delete,objectName=dirPath,absolutePath=.*\\logs($|\\.*)",
+  "-skip:skipAction=Delete,objectName=filePath,absolutePath=.*\\logs\\.*"
+)
+```
+
+Notes for the implementer:
+- The values are regexes. Backslashes must be doubled as shown. If the host's path separator in the log looks different, adjust after the dry run in section 2.1.
+- Also make sure the publish output does NOT contain an `App_Data` or `wwwroot/uploads` folder with test files. Check `src/Api/*.csproj` and `.gitignore`: add `src/Api/App_Data/` and `src/Api/wwwroot/uploads/` to `.gitignore` if they are not there.
+- Keep `-enableRule:AppOffline`. It puts `app_offline.htm` during the sync so files are not locked.
+- `Start-Process -ArgumentList` joins the array with spaces and does not quote. The patterns above have no spaces, so they are safe. If you want to be safer, call `& $msDeploy @argList` and check `$LASTEXITCODE` instead of `Start-Process`.
+
+### 2.1 Dry run first (required)
+
+Add a one-time temporary step BEFORE the real Deploy step (remove it after it passes), same arguments plus `-whatif`:
+
+```powershell
+$argList += "-whatif"
+```
+
+Read the output. Acceptance: no line says `Deleting filePath` / `Deleting dirPath` for anything under `App_Data` or `wwwroot\uploads`. Legit deletes (old DLLs) are fine.
+
+## 3. Change B: FileStorage:BasePath stays configurable, and logs a warning if unsafe
+
+Code is already configurable (`UploadsController.cs:139`, `:207`, `StorageServices.cs:49`). Three controller places and one service duplicate the default path. Refactor so the path is computed ONCE:
+
+- Add `src/Infrastructure/Storage/StoragePaths.cs` (or an options class `FileStorageOptions`) exposing `BasePath` = `configuration["FileStorage:BasePath"] ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage")`.
+- Use it in `UploadsController` (asset + scene) and `LocalDiskFileStorage`. No more copy-pasted defaults.
+- On startup (`Program.cs`, after the app is built), when not Development: create the base path, write and delete a small probe file, and log the resolved absolute path. If it fails, fail fast with a clear message. This catches permission problems at the first deploy, not at the first instructor upload.
+- Optional: if your host gives a folder outside the site root (check the hosting control panel), set it in the `$productionSettings` hashtable in `ci-cd.yml:134-181`:
+
+```powershell
+FileStorage = @{ BasePath = $env:FILE_STORAGE_BASE_PATH }   # only if the host gives such a path
+```
+
+  and add `FILE_STORAGE_BASE_PATH` as a GitHub secret. If not set, leave the key out so the default is used.
+
+## 4. Change C: include uploaded files in the backup
+
+The current backup (`ci-cd.yml:202-225`) is only a DB `.bacpac`. Uploaded files are not covered. Use Web Deploy to pull a copy of the storage folders before deploy. Add a step after "Backup production database" and before "Run database migrations":
+
+```powershell
+- name: Backup uploaded files
+  shell: pwsh
+  run: |
+    $msDeploy = 'C:\Program Files\IIS\Microsoft Web Deploy V3\msdeploy.exe'
+    $serviceUrl = "https://$($env:MONOSTAR_PUBLISH_HOST):8172/msdeploy.axd?site=$($env:MONOSTAR_SITE_NAME)"
+    $backupDir = Join-Path $env:RUNNER_TEMP 'uploads-backup'
+    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+    foreach ($rel in @('App_Data\storage','wwwroot\uploads')) {
+      $src = "-source:contentPath=$($env:MONOSTAR_SITE_NAME)/$($rel -replace '\\','/'),computerName=$serviceUrl,userName=$($env:MONOSTAR_USERNAME),password=$($env:MONOSTAR_PASSWORD),authType=Basic"
+      $dst = "-dest:contentPath=$(Join-Path $backupDir ($rel -replace '\\','_'))"
+      & $msDeploy -verb:sync $src $dst -allowUntrusted
+      if ($LASTEXITCODE -ne 0) { throw "Uploads backup failed for $rel (exit $LASTEXITCODE)." }
+    }
+```
+
+Rules:
+- If the folder does not exist yet (first deploy ever), the step must not fail the pipeline: treat "path not found" as OK only when the folder is truly missing. Test this case.
+- Do NOT upload this backup as a GitHub Actions artifact. It contains student/course content, and the DB `.bacpac` artifact already needs the repo to be private. Keep it on the runner for the run, or compress it and push it to private storage the owner chooses. At minimum, also take a manual backup from the hosting panel before the first deploy (outside code).
+- Because Change A already prevents deletes, this backup is the second safety net, not the main one.
+
+## 5. Change D: upload limits so a 500 MB file really goes through
+
+The code accepts up to 500 MB (`UploadsController.cs:169`, `:176`) and IIS allows 524288000 bytes (`web.config:7`). Two limits are still missing:
+
+1. **Form/multipart limit (real blocker).** `IFormFile` binding uses `FormOptions.MultipartBodyLengthLimit`, default 128 MB. The `[RequestSizeLimit]` attribute does not change it. A 300 MB zip will fail with a 400 / "Multipart body length limit exceeded". Fix in `Program.cs`, services section:
+
+```csharp
+builder.Services.Configure<FormOptions>(o =>
+{
+    o.MultipartBodyLengthLimit = 524_288_000; // 500 MB, keep in sync with the controller
+    o.ValueLengthLimit = int.MaxValue;
+});
+```
+
+   Add `[RequestFormLimits(MultipartBodyLengthLimit = 524288000)]` on `UploadScene` as well. Keep `[RequestSizeLimit(524288000)]`.
+
+2. **IIS limits.** `web.config:7` has `maxAllowedContentLength` = 500 MB. Slightly above the file size is needed because multipart adds overhead: set it to `535822336` (511 MB), and keep the app-level check at exactly 500 MB. Also add the request timeout on the handler: `requestTimeout="00:30:00"` on the `<aspNetCore>` element (`web.config:13`). Shared hosts may enforce their own proxy or request time cap that the app cannot change. If a real 500 MB upload fails with 413/408/502 while small files work, it is the host limit, not the code. Ask the host support, or lower the limit in docs to what the host allows.
+
+3. **Memory:** check how the stream is created before scanning (`UploadsController.cs:~175-205`). `IFormFile` buffers big uploads to a temp file on disk, which is fine. Do not copy the whole file into a `MemoryStream` (500 MB per request will crash a shared app pool). If the code does `new MemoryStream()` + `CopyToAsync`, change it to read from `file.OpenReadStream()` directly. The temp folder must have space: tell the owner to check disk quota on the host.
+
+4. Update `API_DOCUMENTATION.md` and `README.md` with the final real max size and the host's limits.
+
+## 6. Change E: persist the daily upload quota
+
+`UploadsController.cs:230-248` stores the quota in `ICacheService`, but `src/Infrastructure/DependencyInjection.cs:98` registers `AddDistributedMemoryCache()`. It resets on every app restart and deploy, and is not shared between instances. Also, the quota is incremented BEFORE the file is validated and saved (`:61`, `:115`, `:183`), so a rejected upload still eats quota.
+
+Fix:
+1. Move the increment to after the file was saved successfully (or refund the bytes in a `catch`/failure path).
+2. Persist it in SQL Server. Simplest: new table `UploadQuotaUsage (UserId, DayUtc, Bytes)` with a unique index on `(UserId, DayUtc)`, in the existing Catalog or Identity DbContext. Use one atomic statement for the update so two parallel uploads cannot both pass:
+
+```sql
+UPDATE UploadQuotaUsage SET Bytes = Bytes + @bytes
+WHERE UserId = @u AND DayUtc = @d AND Bytes + @bytes <= @limit
+-- if 0 rows affected: insert if missing (catch unique violation and retry once), else quota exceeded
+```
+
+3. Add an EF migration (the pipeline already runs `Api.dll --migrate` before deploy, `ci-cd.yml:227-239`).
+4. Alternative if you want minimum change: keep the cache but accept the reset, and document it. Not recommended for a paid platform.
+
+## 7. Change F: smoke test for uploads, and the Swagger note
+
+- Swagger is intentionally ON for now (`ci-cd.yml:157-159`), and the smoke test expects `/swagger/index.html` = 200 (`:320`). When Swagger is turned OFF later, change `Enabled = $false` AND change that check to expect 404 in the same commit, or the pipeline will fail after deploy.
+- Add a new smoke check AFTER the existing ones: `GET /api/uploads/...` is authenticated, so do not call it. Instead use the verification procedure in section 8 manually the first time.
+
+## 8. Safe verification procedure (do this BEFORE any real upload)
+
+1. Make sure a manual backup from the hosting panel exists (files + DB).
+2. Deploy the changes above with the `-whatif` dry run step (section 2.1). Confirm no delete lines for `App_Data` / `wwwroot\uploads`.
+3. Deploy for real once. Confirm the pipeline is green.
+4. As an instructor/admin, upload a small dummy `test-scene.zip` (1 MB, valid zip) through `POST /api/uploads/scene` and a dummy `test.png` through `POST /api/uploads/image`. Save the returned `storageKey` and the image URL.
+5. Confirm both files are reachable: the image URL returns 200; for the zip, create a draft course with the `storageKey` and download it as an enrolled student via the download token endpoint (`POST /api/progress/courses/{courseId}/scene-download-token`, then the download URL). Confirm the downloaded file's hash matches the original.
+6. Trigger a second deploy (push an empty commit to main, or re-run the workflow). Wait for green.
+7. Repeat step 5. Both files must still exist and match. If either is missing, STOP: do not allow real uploads, fix the skip rules, restore from the backup.
+8. Upload a large dummy zip (about 400-500 MB, any valid zip) once on the real host. Confirm success, the time it took, and that a 2nd upload does not exceed the daily quota (2 GB default, `UploadsController.cs:24`).
+9. Restart the app (host panel recycle) and upload one small file: quota must not reset to zero if Change E is done.
+10. Delete the dummy courses/files, or keep them hidden (unpublished).
+
+## 9. Acceptance criteria
+
+- [ ] A normal deploy never deletes anything under `App_Data` or `wwwroot\uploads` (proved by the dry run and by step 7 above).
+- [ ] The Deploy step still removes obsolete app files (no blanket DoNotDeleteRule).
+- [ ] Uploaded storage path is computed in one place; the app logs it at startup and fails fast if it is not writable.
+- [ ] Backup includes the uploaded files; the files backup is not published as a public/artifact download.
+- [ ] A ~500 MB zip uploads successfully on the real host (or the real host limit is measured and documented, and the code limit is lowered to match).
+- [ ] The daily quota survives restart/deploy and is not charged for rejected uploads; two parallel uploads cannot exceed the limit.
+- [ ] `dotnet build` and all existing tests pass; new tests added (below).
+- [ ] When Swagger is later disabled, the smoke test is changed in the same commit.
+- [ ] No secrets or real file contents in the repo or workflow logs.
+
+## 10. Tests to add
+
+- Unit/integration: quota service rejects when over the limit, does not charge on failed validation, and is atomic under 2 parallel calls (SQL Server test like `MigrationIntegrationTests.cs`).
+- Integration: `UploadScene` with a file larger than 128 MB (generate a sparse/zeroed zip in the test) is accepted when `FormOptions` is set. If too slow for CI, mark as manual and describe it in README.
+- Unit: the storage path helper returns the configured `FileStorage:BasePath` when set, otherwise the default.
+
+## 11. Review checklist (for the reviewer)
+
+- [ ] `ci-cd.yml` Deploy: 4+ skip rules present, regex escaping right, `-whatif` step removed after verification.
+- [ ] `.gitignore` covers `App_Data/` and `wwwroot/uploads/`.
+- [ ] No hard-coded paths or secrets added; `FILE_STORAGE_BASE_PATH` (if used) only from secrets.
+- [ ] Backup step does not fail on a missing folder on the very first deploy, and does fail on real errors.
+- [ ] `FormOptions`, `RequestSizeLimit`, `RequestFormLimits`, `web.config` limit and docs all show consistent numbers (500 MB file, 511 MB request).
+- [ ] Quota increments after success; migration added; unique index on `(UserId, DayUtc)`.
+- [ ] No `MemoryStream` copy of the whole upload.
+- [ ] README/API docs updated; Swagger smoke-test note kept.
+
+## 12. Things only the owner can do (outside code)
+
+- Take a manual files + DB backup from the hosting panel before the first deploy, and test a restore once.
+- Ask the host (runasp.net support/panel) about: max request size/time for uploads, disk quota, and whether a writable folder outside the site root exists.
+- Add any new GitHub secrets (`FILE_STORAGE_BASE_PATH` only if used).
+- After everything is green: set `RemoveLegacyDemoUsers = $false` (`ci-cd.yml:149`) and make the repo private (the DB backup artifact at `:220-225` is only safe in a private repo).

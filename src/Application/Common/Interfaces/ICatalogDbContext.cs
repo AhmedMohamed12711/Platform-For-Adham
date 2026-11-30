@@ -15,6 +15,7 @@ public interface ICatalogDbContext
     DbSet<Lesson> Lessons { get; }
     DbSet<LessonAsset> LessonAssets { get; }
     DbSet<Review> Reviews { get; }
+    DbSet<UploadQuotaUsage> UploadQuotaUsages { get; }
 
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
 }

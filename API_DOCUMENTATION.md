@@ -890,8 +890,10 @@ Upload course project files, assets, textures, or 3D models into private storage
 ---
 
 ### `POST /api/uploads/scene` (Instructor, Admin)
-Upload a course Scene archive into private storage (`App_Data/storage/scenes`). Max 500MB.
+Upload a course Scene archive into private storage (`App_Data/storage/scenes`, or `FileStorage:BasePath`). Max file size: **500 MB** (524,288,000 bytes; IIS request limit is 511 MB to account for multipart overhead, with a 30-minute request timeout).
 * Supported: **`.zip` and `.rar` only**.
+* **Daily Quota:** 2 GB/day per user by default (`Uploads:DailyQuotaBytes`), persisted in SQL Server (`UploadQuotaUsages`) and charged only after the file passes validation and is saved.
+* **Shared Hosting Note:** Shared hosts (such as MonsterASP.NET / `runasp.net`) may enforce an upstream proxy body-size or timeout cap below 500 MB; verify disk quota and host limits if a large upload returns `413` / `408` / `502`.
 
 **Form Data:**
 * `file`: Binary `.zip` or `.rar` file.

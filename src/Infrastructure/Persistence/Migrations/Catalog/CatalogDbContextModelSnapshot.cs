@@ -332,6 +332,29 @@ namespace Infrastructure.Persistence.Migrations.Catalog
                     b.ToTable("SoftwareTags", (string)null);
                 });
 
+            modelBuilder.Entity("Domain.Catalog.UploadQuotaUsage", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<long>("BytesUsed")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("DayUtc")
+                        .HasColumnType("date");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "DayUtc")
+                        .IsUnique();
+
+                    b.ToTable("UploadQuotaUsages", (string)null);
+                });
+
             modelBuilder.Entity("Domain.Catalog.Course", b =>
                 {
                     b.HasOne("Domain.Catalog.Category", "Category")

@@ -570,6 +570,68 @@ public class SystemReadinessAndFeaturesTests
         Assert.True(await vUserManager.IsInRoleAsync(prodAdmin, Roles.Admin));
     }
 
+    // ─── 6. Upload Storage & Quota Tests ─────────────────────────────────────
+
+    [Fact]
+    public void StoragePaths_ResolveBasePath_UsesConfiguredOrDefault()
+    {
+        var defaultConfig = new ConfigurationBuilder().Build();
+        var defaultResolved = StoragePaths.ResolveBasePath(defaultConfig);
+        Assert.Equal(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "App_Data", "storage")), defaultResolved);
+
+        var customPath = Path.Combine(Path.GetTempPath(), "custom-3d-storage");
+        var customConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["FileStorage:BasePath"] = customPath })
+            .Build();
+        Assert.Equal(Path.GetFullPath(customPath), StoragePaths.ResolveBasePath(customConfig));
+    }
+
+    [Fact]
+    public async Task SqlUploadQuotaService_AndUploadsController_DoNotChargeOnValidationFailure()
+    {
+        var dbName = $"quota-test-{Guid.NewGuid():N}";
+        var options = new DbContextOptionsBuilder<CatalogDbContext>()
+            .UseInMemoryDatabase(dbName)
+            .Options;
+
+        await using var db = new CatalogDbContext(options);
+        var quotaService = new SqlUploadQuotaService(db);
+        var userId = Guid.NewGuid();
+        const long dailyLimit = 1024L * 1024L; // 1 MB
+
+        // Consuming within limit succeeds; exceeding limit returns error
+        Assert.Null(await quotaService.TryConsumeAsync(userId, 600_000, dailyLimit));
+        var overError = await quotaService.TryConsumeAsync(userId, 500_000, dailyLimit);
+        Assert.NotNull(overError);
+
+        // Simulate rejected upload (invalid extension) via UploadsController: quota must stay at 600_000
+        var controller = new UploadsController(
+            new FakeHostEnvironment(Environments.Production),
+            new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["Uploads:DailyQuotaBytes"] = dailyLimit.ToString() })
+                .Build(),
+            fileScanner: null,
+            cacheService: null,
+            uploadQuotaService: quotaService);
+
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(new ClaimsIdentity(
+                    [new Claim(ClaimTypes.NameIdentifier, userId.ToString())], "TestAuth"))
+            }
+        };
+
+        await using var ms = new MemoryStream(new byte[1024]);
+        var badFile = new FormFile(ms, 0, ms.Length, "file", "malware.exe");
+        var result = await controller.UploadScene(badFile, CancellationToken.None);
+        Assert.IsType<BadRequestObjectResult>(result);
+
+        var usageRow = await db.UploadQuotaUsages.FirstAsync(x => x.UserId == userId);
+        Assert.Equal(600_000, usageRow.BytesUsed);
+    }
+
     private sealed class FakeInvalidSignaturePayPalService : IPayPalService
     {
         public Task<PayPalOrderResult> CreateOrderAsync(

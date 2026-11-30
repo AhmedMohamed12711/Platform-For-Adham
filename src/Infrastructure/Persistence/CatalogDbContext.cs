@@ -17,6 +17,7 @@ public class CatalogDbContext(DbContextOptions<CatalogDbContext> options)
     public DbSet<Lesson> Lessons => Set<Lesson>();
     public DbSet<LessonAsset> LessonAssets => Set<LessonAsset>();
     public DbSet<Review> Reviews => Set<Review>();
+    public DbSet<UploadQuotaUsage> UploadQuotaUsages => Set<UploadQuotaUsage>();
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -118,6 +119,14 @@ public class CatalogDbContext(DbContextOptions<CatalogDbContext> options)
                 .WithMany(x => x.Reviews)
                 .HasForeignKey(x => x.CourseId)
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        builder.Entity<UploadQuotaUsage>(b =>
+        {
+            b.ToTable("UploadQuotaUsages");
+            b.HasKey(x => x.Id);
+            b.Property(x => x.DayUtc).HasColumnType("date");
+            b.HasIndex(x => new { x.UserId, x.DayUtc }).IsUnique();
         });
     }
 }
