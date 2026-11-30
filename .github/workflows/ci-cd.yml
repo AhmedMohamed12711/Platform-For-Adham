@@ -240,7 +240,7 @@ jobs:
             $output = & $msDeploy -verb:sync $src $dst -allowUntrusted 2>&1
             $outputText = ($output | Out-String)
             if ($LASTEXITCODE -ne 0) {
-              if ($outputText -match 'does not exist|not found|ERROR_FILE_NOT_FOUND|Cannot find') {
+              if ($outputText -match 'FileOrFolderNotFound|Could not find|does not exist|not found|ERROR_FILE_NOT_FOUND|Cannot find') {
                 Write-Host "Storage folder '$rel' does not exist on server yet. Skipping backup for '$rel'."
               }
               else {
