@@ -148,7 +148,9 @@ try
     builder.Services.AddHangfireServer();
 
     builder.Services.AddHealthChecks()
-        .AddCheck<DatabaseHealthCheck>("database");
+        .AddCheck<LivenessHealthCheck>("liveness", tags: ["live"])
+        .AddCheck<DatabaseHealthCheck>("database", tags: ["ready"])
+        .AddCheck<StorageHealthCheck>("storage", tags: ["ready"]);
 
     builder.Services.AddRateLimiter(options =>
     {
@@ -374,9 +376,23 @@ try
     {
         service = "3D Learning Platform API",
         status = "running",
-        health = "/health"
+        health_live = "/health/live",
+        health_ready = "/health/ready"
     }));
 
+    // /health/live — always 200 if process is running (liveness probe)
+    app.MapHealthChecks("/health/live", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
+    {
+        Predicate = check => check.Tags.Contains("live")
+    });
+
+    // /health/ready — checks DB + storage (readiness probe)
+    app.MapHealthChecks("/health/ready", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
+    {
+        Predicate = check => check.Tags.Contains("ready")
+    });
+
+    // /health — legacy full check (all)
     app.MapHealthChecks("/health");
     app.MapControllers();
 
