@@ -52,10 +52,20 @@ public class LearningDbContext(DbContextOptions<LearningDbContext> options)
             b.Property(x => x.FileName).HasMaxLength(255).IsRequired();
         });
 
+        builder.Entity<Certificate>(b =>
+        {
+            b.ToTable("Certificates");
+            b.HasKey(x => x.Id);
+            b.Property(x => x.VerificationCode).HasMaxLength(64).IsRequired();
+            b.HasIndex(x => x.VerificationCode).IsUnique();
+            b.HasIndex(x => new { x.StudentId, x.CourseId });
+        });
+
         builder.Entity<DiscussionPost>(b =>
         {
             b.ToTable("DiscussionPosts");
             b.HasKey(x => x.Id);
+            b.HasIndex(x => new { x.CourseId, x.CreatedAt });
             b.HasMany(x => x.Replies)
                 .WithOne()
                 .HasForeignKey(x => x.PostId)

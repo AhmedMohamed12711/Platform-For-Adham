@@ -31,6 +31,8 @@ public class GetInstructorCoursesQueryHandler(ICatalogDbContext dbContext)
                 c.Status,
                 c.DurationMinutes,
                 c.ThumbnailUrl,
+                c.SceneImageUrl,
+                !string.IsNullOrWhiteSpace(c.SceneFileStorageKey),
                 c.AverageRating,
                 c.TotalReviews,
                 c.EnrolledStudentsCount,

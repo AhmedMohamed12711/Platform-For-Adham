@@ -59,8 +59,15 @@ public class CatalogDbContext(DbContextOptions<CatalogDbContext> options)
             b.Property(x => x.Title).HasMaxLength(300).IsRequired();
             b.Property(x => x.Slug).HasMaxLength(300).IsRequired();
             b.HasIndex(x => x.Slug).IsUnique();
+            b.HasIndex(x => new { x.Status, x.CreatedAt });
+            b.HasIndex(x => x.InstructorId);
             b.Property(x => x.Price).HasPrecision(18, 2);
             b.Property(x => x.DiscountPrice).HasPrecision(18, 2);
+
+            // Scene fields
+            b.Property(x => x.SceneImageUrl).HasMaxLength(2000);
+            b.Property(x => x.SceneFileStorageKey).HasMaxLength(500);
+            b.Property(x => x.SceneFileName).HasMaxLength(260);
 
             b.HasOne(x => x.Category)
                 .WithMany(x => x.Courses)
@@ -106,6 +113,7 @@ public class CatalogDbContext(DbContextOptions<CatalogDbContext> options)
             b.HasKey(x => x.Id);
             b.Property(x => x.Comment).HasMaxLength(2000).IsRequired();
             b.HasIndex(x => new { x.StudentId, x.CourseId }).IsUnique();
+            b.HasIndex(x => new { x.CourseId, x.ModerationStatus });
             b.HasOne(x => x.Course)
                 .WithMany(x => x.Reviews)
                 .HasForeignKey(x => x.CourseId)

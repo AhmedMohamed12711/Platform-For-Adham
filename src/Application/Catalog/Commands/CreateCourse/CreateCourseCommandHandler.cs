@@ -41,6 +41,10 @@ public class CreateCourseCommandHandler(ICatalogDbContext dbContext)
             Status = Domain.Catalog.CourseStatus.Draft,
             ThumbnailUrl = request.ThumbnailUrl,
             PreviewVideoUrl = request.PreviewVideoUrl,
+            SceneImageUrl = request.SceneImageUrl,
+            SceneFileStorageKey = request.SceneFileStorageKey,
+            SceneFileName = request.SceneFileName,
+            SceneFileSizeBytes = request.SceneFileSizeBytes,
             CreatedAt = DateTime.UtcNow
         };
 

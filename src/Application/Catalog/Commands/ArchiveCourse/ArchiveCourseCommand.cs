@@ -18,7 +18,7 @@ public class ArchiveCourseCommandValidator : AbstractValidator<ArchiveCourseComm
     }
 }
 
-public class ArchiveCourseCommandHandler(ICatalogDbContext dbContext)
+public class ArchiveCourseCommandHandler(ICatalogDbContext dbContext, ICacheService? cache = null)
     : IRequestHandler<ArchiveCourseCommand, bool>
 {
     public async Task<bool> Handle(ArchiveCourseCommand request, CancellationToken cancellationToken)
@@ -34,6 +34,12 @@ public class ArchiveCourseCommandHandler(ICatalogDbContext dbContext)
         course.UpdatedAt = DateTime.UtcNow;
 
         await dbContext.SaveChangesAsync(cancellationToken);
+
+        if (cache is not null)
+        {
+            await cache.RemoveAsync(CacheKeys.CourseBySlug(course.Slug), cancellationToken);
+        }
+
         return true;
     }
 }

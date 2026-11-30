@@ -1,9 +1,11 @@
 # 📚 3D Learning Platform — Complete API Documentation
 
 > **Build Status:** ✅ Build Succeeded (0 Errors)  
-> **Tests:** ✅ 62/62 Passed  
+> **Tests:** ✅ 84/84 Passed  
 > **Architecture:** Modular Monolith — Clean Architecture + CQRS (MediatR)  
 > **Auth:** JWT Bearer + Refresh Token Rotation  
+> **Payment Gateway:** PayPal (Primary Automated Checkout + Verified Webhooks)  
+> **Observability & Caching:** Serilog (Rolling Daily + Error Logs) + Distributed Cache (Redis-ready)  
 > **Base URL:** `https://localhost:7xxx/api`
 
 ---
@@ -35,7 +37,7 @@
 |--------|---------------|
 | **Identity** | Registration, login, JWT, refresh tokens, password reset, profile |
 | **Catalog** | Courses, sections, lessons, assets, categories, reviews, instructors |
-| **Payments** | Cart, InstaPay manual checkout, receipt review, orders, coupons, and refunds |
+| **Payments** | Cart, PayPal checkout & capture, PayPal webhooks, orders, coupons, and refunds |
 | **Learning** | Enrollments, progress tracking, certificates, downloads |
 | **Quizzes** | Quiz CRUD, attempts, grading |
 | **Community** | Discussion posts, replies (Q&A per course/lesson) |
@@ -241,14 +243,15 @@ Search, filter, and paginate published courses.
 **Query Parameters:**
 | Param | Type | Description |
 |-------|------|-------------|
-| `Search` | string? | Search by title |
+| `Search` | string? | Search by title, subtitle, or description |
 | `CategoryId` | Guid? | Filter by category |
-| `Level` | enum? | `Beginner`, `Intermediate`, `Advanced` |
-| `MinPrice` | decimal? | Min price filter |
+| `Level` | enum? | `Beginner`, `Intermediate`, `Advanced`, `AllLevels` |
+| `SoftwareTagId` | Guid? | Filter by software tag |
 | `MaxPrice` | decimal? | Max price filter |
-| `SortBy` | string? | `price`, `rating`, `newest` |
+| `MinRating` | double? | Minimum average rating |
+| `SortBy` | string? | `price_asc`, `price_desc`, `rating`, `popular` (default: newest) |
 | `Page` | int | Page number (default 1) |
-| `PageSize` | int | Items per page (default 12) |
+| `PageSize` | int | Items per page (default 10, max 100) |
 
 **Response (200):**
 ```json
@@ -259,21 +262,27 @@ Search, filter, and paginate published courses.
       "title": "Mastering V-Ray Lighting",
       "slug": "mastering-v-ray-lighting",
       "subtitle": "...",
+      "instructorId": "guid",
       "instructorName": "Adham",
+      "categoryId": "guid",
       "categoryName": "3D Architecture",
+      "level": "Intermediate",
       "price": 199.99,
       "discountPrice": 149.99,
-      "level": "Intermediate",
       "status": "Published",
+      "durationMinutes": 480,
+      "thumbnailUrl": "/uploads/images/...",
+      "sceneImageUrl": "/uploads/images/scene-preview.png",
+      "hasSceneFile": true,
       "averageRating": 4.8,
       "totalReviews": 42,
       "enrolledStudentsCount": 150,
-      "thumbnailUrl": "https://..."
+      "softwareTags": []
     }
   ],
   "totalCount": 25,
   "page": 1,
-  "pageSize": 12
+  "pageSize": 10
 }
 ```
 
@@ -293,9 +302,15 @@ Get full course details by slug (sections, lessons, instructor info).
   "instructorName": "Adham",
   "price": 199.99,
   "discountPrice": 149.99,
+  "thumbnailUrl": "/uploads/images/thumb.png",
+  "previewVideoUrl": null,
+  "sceneImageUrl": "/uploads/images/scene-preview.png",
+  "sceneFileName": "villa_scene.rar",
+  "sceneFileSizeBytes": 52428800,
+  "hasSceneFile": true,
   "averageRating": 4.8,
   "totalReviews": 42,
-  "totalDurationMinutes": 480,
+  "durationMinutes": 480,
   "sections": [
     {
       "id": "guid",
@@ -383,10 +398,15 @@ Create a new course draft.
   "price": 299.99,
   "discountPrice": 199.99,
   "softwareTagIds": ["guid1", "guid2"],
-  "thumbnailUrl": "https://...",
-  "previewVideoUrl": "https://..."
+  "thumbnailUrl": "/uploads/images/thumb.png",
+  "previewVideoUrl": null,
+  "sceneImageUrl": "/uploads/images/scene-preview.png",
+  "sceneFileStorageKey": "scenes/a1b2c3d4.rar",
+  "sceneFileName": "villa_scene.rar",
+  "sceneFileSizeBytes": 52428800
 }
 ```
+> **Note:** `sceneFileStorageKey` and `sceneFileName` must end with `.zip` or `.rar` (validated by FluentValidation).
 **Response (201):**
 ```json
 { "courseId": "guid", "message": "Course draft created successfully." }
@@ -557,16 +577,26 @@ Remove applied coupon.
 ## 5. Orders & Payments 🔒
 
 ### `POST /api/orders/checkout`
-Create an order from the cart for manual InstaPay transfer. Transfer the displayed amount, then submit the receipt for administrator review.
+Create an order from the current cart and initiate **PayPal** checkout (primary payment gateway).
+
+**Request Body (Optional):**
+```json
+{
+  "returnUrl": "https://yourfrontend.com/checkout/success",
+  "cancelUrl": "https://yourfrontend.com/checkout/cancel"
+}
+```
 
 **Response (200):**
 ```json
 {
   "orderId": "guid",
+  "payPalOrderId": "5O190127TN364715T",
+  "approvalUrl": "https://www.sandbox.paypal.com/checkoutnow?token=5O190127TN364715T",
   "total": 199.99,
-  "message": "Order created. Transfer the amount via InstaPay, then submit your receipt for review.",
-  "paymentMethod": "InstaPay",
-  "instructionsUrl": "/api/orders/instapay-instructions"
+  "amountInUsd": 4.00,
+  "message": "PayPal order created successfully. Please redirect the student to the approval URL.",
+  "paymentMethod": "PayPal"
 }
 ```
 
@@ -599,61 +629,11 @@ Get order details by ID (own orders only).
 
 ---
 
-### `GET /api/orders/instapay-instructions` (Public)
-Get InstaPay payment details and transfer instructions for students.
-
-**Response (200):**
-```json
-{
-  "accountHandle": "adhamtarek1144@instapay",
-  "phoneNumber": "01555707915",
-  "paymentLink": "https://ipn.eg/S/adhamtarek1144/instapay/8II4oY",
-  "accountName": "Adham Tarek",
-  "instructions": "1. حول المبلغ المطلوب عبر تطبيق انستاباي إلى adhamtarek1144@instapay أو رقم 01555707915 أو الرابط المباشر.\n2. التقط سكرين شوت لإيصال التحويل الناجح.\n3. ارفع صورة الإيصال واكتب رقم المحفظة أو اسم الحساب المحول منه.\n4. سيتم مراجعة الطلب وتفعيل الكورسات في حسابك فوراً."
-}
-```
-
----
-
-### `POST /api/orders/{id}/receipt` 🔒
-Submit payment receipt using an image URL (Student).
-
-**Request Body:**
-```json
-{
-  "senderDetails": "01555707915 - Adham Tarek",
-  "receiptImageUrl": "https://example.com/receipt.jpg"
-}
-```
-
-**Response (200):**
-```json
-{
-  "succeeded": true,
-  "orderId": "guid",
-  "message": "Receipt submitted successfully! Your payment is currently under review by the administration.",
-  "errors": []
-}
-```
-
----
-
-### `POST /api/orders/{id}/receipt/upload` 🔒 (multipart/form-data)
-Submit payment receipt by uploading an image or PDF file (Student).
-
-**Form Data:**
-* `file`: (Binary image: JPG, PNG, WEBP, or PDF up to 10MB)
-* `senderDetails`: "01555707915"
-
-**Response (200):**
-```json
-{
-  "succeeded": true,
-  "orderId": "guid",
-  "message": "Receipt submitted successfully! Your payment is currently under review by the administration.",
-  "errors": []
-}
-```
+### Retired Manual Receipt Endpoints (`410 Gone`)
+The following legacy manual payment endpoints are disabled and return `410 Gone`:
+* `GET /api/orders/instapay-instructions`
+* `POST /api/orders/{id}/receipt`
+* `POST /api/orders/{id}/receipt/upload`
 
 ---
 
@@ -809,7 +789,17 @@ Generate single-use download token for lesson asset.
 ```
 **Response (200):**
 ```json
-{ "tokenId": "guid", "downloadUrl": "/api/progress/download/{tokenId}", "expiresAt": "..." }
+{ "token": "guid", "resourceKey": "assets/...", "fileName": "project.zip", "downloadUrl": "/api/progress/download/{token}", "expiresAt": "..." }
+```
+
+---
+
+### `POST /api/progress/courses/{courseId}/scene-download-token`
+Generate single-use download token for a course's Scene archive (`.zip` / `.rar`). Accessible to enrolled students, paid order owners, the course instructor, or Admin.
+
+**Response (200):**
+```json
+{ "token": "guid", "resourceKey": "scenes/...", "fileName": "villa_scene.rar", "downloadUrl": "/api/progress/download/{token}", "expiresAt": "..." }
 ```
 
 ---
@@ -881,8 +871,8 @@ Upload an image (avatar, course thumbnail, marketing banner). Max 5MB.
 ---
 
 ### `POST /api/uploads/asset` (Instructor, Admin)
-Upload course project files, assets, textures, or 3D models. Max 200MB.
-* Supported: `ZIP`, `RAR`, `7Z`, `PDF`, `BLEND`, `MAX`, `FBX`, `OBJ`, `C4D`, `PSD`, `MP4`.
+Upload course project files, assets, textures, or 3D models into private storage (`App_Data/storage/assets`). Max 200MB.
+* Supported: `ZIP`, `RAR`, `7Z`, `PDF`, `BLEND`, `MAX`, `FBX`, `OBJ`, `C4D`, `JPG`, `JPEG`, `PNG`, `PSD`, `TXT`, `MP4`.
 
 **Form Data:**
 * `file`: Binary asset file.
@@ -890,10 +880,29 @@ Upload course project files, assets, textures, or 3D models. Max 200MB.
 **Response (200):**
 ```json
 {
-  "url": "/uploads/assets/e5f6g7h8.zip",
-  "storageKey": "e5f6g7h8.zip",
+  "storageKey": "assets/e5f6g7h8.zip",
   "fileName": "archviz-assets.zip",
-  "sizeBytes": 52428800
+  "sizeBytes": 52428800,
+  "note": "Use POST /api/progress/download-token to generate a time-limited download link."
+}
+```
+
+---
+
+### `POST /api/uploads/scene` (Instructor, Admin)
+Upload a course Scene archive into private storage (`App_Data/storage/scenes`). Max 500MB.
+* Supported: **`.zip` and `.rar` only**.
+
+**Form Data:**
+* `file`: Binary `.zip` or `.rar` file.
+
+**Response (200):**
+```json
+{
+  "storageKey": "scenes/a1b2c3d4.rar",
+  "fileName": "villa_scene.rar",
+  "sizeBytes": 104857600,
+  "note": "Pass storageKey, fileName, sizeBytes when creating/updating the course. Students download via POST /api/progress/courses/{courseId}/scene-download-token."
 }
 ```
 
@@ -1224,7 +1233,7 @@ Record a manual InstaPay refund and revoke the enrollments. The administrator mu
 
 ## 14. Payment verification
 
-Online payment webhooks are disabled. Payments are completed only through InstaPay manual transfer: the student uploads a receipt and an administrator approves or rejects it. The platform emails all administrators after a receipt is submitted, and emails the student after approval or rejection.
+Payments are processed automatically via **PayPal** (`POST /api/orders/checkout` or `POST /api/payments/paypal/create-order`), followed by either student approval redirect (`GET/POST /api/payments/paypal/capture`) or verified PayPal webhooks (`POST /api/payments/webhook/paypal`). Course enrollments are granted atomically upon successful capture, with idempotent `GatewayEventId` deduplication. Legacy manual receipt submission endpoints are retired (`410 Gone`).
 
 ---
 
@@ -1296,31 +1305,45 @@ Online payment webhooks are disabled. Payments are completed only through InstaP
 
 ## Error Responses
 
-All errors follow a consistent format:
+All unhandled and domain errors are mapped by `ExceptionHandlingMiddleware` to **RFC 7807 `application/problem+json`** responses with `traceId` and structured Serilog logging (`logs/api-.log` & `logs/errors-.log`):
 
-**400 Bad Request:**
+**400 Bad Request (`ValidationException` / `ArgumentException`):**
 ```json
-{ "errors": ["Validation error message"] }
+{
+  "title": "Validation Error",
+  "status": 400,
+  "detail": "One or more validation errors occurred.",
+  "instance": "/api/instructor/courses",
+  "errors": { "SceneFileName": ["Scene file name must have a .zip or .rar extension."] },
+  "traceId": "correlation-id"
+}
 ```
 
-**401 Unauthorized:**
+**403 Forbidden (`UnauthorizedAccessException`):** Role mismatch or missing course ownership.
+
+**404 Not Found (`KeyNotFoundException`):**
 ```json
-{ "errors": ["Invalid credentials"] }
+{ "title": "Not Found", "status": 404, "detail": "Resource not found.", "traceId": "correlation-id" }
 ```
 
-**403 Forbidden:** Role mismatch (e.g., Student accessing Admin endpoints).
+**409 Conflict (`InvalidOperationException` / `DbUpdateConcurrencyException` / `DbUpdateException`):** State or concurrency conflict.
 
-**404 Not Found:**
-```json
-{ "message": "Resource not found." }
-```
+**410 Gone:** Retired manual receipt payment endpoints.
 
-**429 Too Many Requests:** Rate limited (OTP endpoint).
+**429 Too Many Requests:** Rate limited (`OtpLimiter`: 3/min, `AuthLimiter`: 10/min).
+
+**502 Bad Gateway / 504 Gateway Timeout:** Downstream HTTP or timeout errors (e.g., PayPal API).
 
 **500 Internal Server Error:**
 ```json
-{ "error": "An unexpected error occurred.", "traceId": "correlation-id" }
+{
+  "title": "Internal Server Error",
+  "status": 500,
+  "detail": "An unexpected error occurred. Please try again later.",
+  "traceId": "correlation-id"
+}
 ```
+*(In `Development`, `exceptionType`, `detailMessage`, and `innerException` are also included.)*
 
 ---
 
@@ -1330,12 +1353,14 @@ All errors follow a consistent format:
 |---------|---------------|
 | **Server-side pricing** | Cart & checkout NEVER trust client-sent prices — always loaded from Catalog DB |
 | **JWT secrets** | Not in source control. Loaded from environment variables / user-secrets |
-| **Payment verification** | Admin reviews the private InstaPay receipt before activating enrollment |
+| **Payment verification** | PayPal order capture + cryptographic PayPal webhook signature verification + `GatewayEventId` idempotency |
+| **Private Scene & Asset Storage** | Stored in `App_Data/storage` (outside `wwwroot`), accessed only via single-use 15-min download tokens |
+| **Security Headers & Compression** | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, HTTPS Response Compression |
 | **Review integrity** | Enrollment required + one per student + default Pending moderation |
-| **Password hashing** | ASP.NET Identity (bcrypt/PBKDF2) |
+| **Password hashing** | ASP.NET Identity (PBKDF2) |
 | **Refresh token rotation** | Old token revoked on each refresh |
-| **Rate limiting** | OTP endpoint: 3 requests/minute |
+| **Rate limiting** | `OtpLimiter`: 3 req/min, `AuthLimiter`: 10 req/min |
 
 ---
 
-> **Generated:** October 2026 | **Version:** 1.0 | **Tests:** 46/46 ✅
+> **Updated:** November 2026 | **Version:** 2.0 | **Tests:** 84/84 ✅

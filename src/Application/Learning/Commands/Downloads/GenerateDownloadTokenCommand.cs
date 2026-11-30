@@ -11,6 +11,11 @@ public record GenerateDownloadTokenCommand(
     Guid LessonId,
     Guid AssetId) : IRequest<DownloadTokenResultDto>;
 
+public record GenerateCourseSceneDownloadTokenCommand(
+    Guid UserId,
+    Guid CourseId,
+    bool IsAdmin = false) : IRequest<DownloadTokenResultDto>;
+
 public record DownloadTokenResultDto(
     Guid Token,
     string ResourceKey,
@@ -33,6 +38,7 @@ public class DownloadTokenCommandHandler(
     IDownloadTokenCache tokenCache,
     IFileStorage fileStorage)
     : IRequestHandler<GenerateDownloadTokenCommand, DownloadTokenResultDto>,
+      IRequestHandler<GenerateCourseSceneDownloadTokenCommand, DownloadTokenResultDto>,
       IRequestHandler<ValidateDownloadTokenQuery, DownloadTokenValidationResultDto>
 {
     public async Task<DownloadTokenResultDto> Handle(GenerateDownloadTokenCommand request, CancellationToken cancellationToken)
@@ -101,6 +107,69 @@ public class DownloadTokenCommandHandler(
             token.FileName,
             token.ExpiresAt,
             downloadUrl
+        );
+    }
+
+    public async Task<DownloadTokenResultDto> Handle(GenerateCourseSceneDownloadTokenCommand request, CancellationToken cancellationToken)
+    {
+        var course = await catalogDb.Courses
+            .AsNoTracking()
+            .Where(c => c.Id == request.CourseId)
+            .Select(c => new { c.Id, c.InstructorId, c.SceneFileStorageKey, c.SceneFileName })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (course == null || string.IsNullOrWhiteSpace(course.SceneFileStorageKey))
+        {
+            throw new KeyNotFoundException("Scene file not found for this course.");
+        }
+
+        var isAuthorized = request.IsAdmin || course.InstructorId == request.UserId;
+        if (!isAuthorized)
+        {
+            var now = DateTime.UtcNow;
+            var isEnrolled = await learningDb.Enrollments
+                .AsNoTracking()
+                .AnyAsync(e => e.StudentId == request.UserId
+                            && e.CourseId == request.CourseId
+                            && !e.IsRevoked
+                            && (e.ExpiresAt == null || e.ExpiresAt > now), cancellationToken);
+
+            var hasPaidOrder = isEnrolled || await paymentsDb.Orders
+                .AsNoTracking()
+                .AnyAsync(o => o.UserId == request.UserId
+                            && o.Status == Domain.Payments.OrderStatus.Paid
+                            && o.Items.Any(i => i.CourseId == request.CourseId), cancellationToken);
+
+            isAuthorized = isEnrolled || hasPaidOrder;
+        }
+
+        if (!isAuthorized)
+        {
+            throw new UnauthorizedAccessException("Download access denied: User does not own this course.");
+        }
+
+        var fileName = !string.IsNullOrWhiteSpace(course.SceneFileName)
+            ? course.SceneFileName
+            : Path.GetFileName(course.SceneFileStorageKey);
+
+        var token = new DownloadToken
+        {
+            Token = Guid.NewGuid(),
+            UserId = request.UserId,
+            LessonId = course.Id,
+            StorageKey = course.SceneFileStorageKey,
+            FileName = fileName,
+            ExpiresAt = DateTime.UtcNow.AddMinutes(15)
+        };
+
+        await tokenCache.StoreAsync(token, cancellationToken);
+
+        return new DownloadTokenResultDto(
+            token.Token,
+            token.StorageKey,
+            token.FileName,
+            token.ExpiresAt,
+            $"/api/progress/download/{token.Token}"
         );
     }
 

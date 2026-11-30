@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Claims;
 using System.Threading.RateLimiting;
 using Api.Health;
 using Api.Middleware;
@@ -13,9 +14,26 @@ using Infrastructure.BackgroundJobs;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.OpenApi.Models;
 using Serilog;
+using Serilog.Events;
+
 Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Information()
     .WriteTo.Console()
     .CreateBootstrapLogger();
+
+AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
+{
+    if (eventArgs.ExceptionObject is Exception ex)
+    {
+        Log.Fatal(ex, "Unhandled AppDomain exception (IsTerminating={IsTerminating})", eventArgs.IsTerminating);
+    }
+};
+
+TaskScheduler.UnobservedTaskException += (_, eventArgs) =>
+{
+    Log.Error(eventArgs.Exception, "Unobserved task exception");
+    eventArgs.SetObserved();
+};
 
 try
 {
@@ -36,10 +54,31 @@ try
         .ReadFrom.Services(services)
         .Enrich.FromLogContext()
         .Enrich.WithProperty("Application", "ThreeDPlatform.Api")
-        .WriteTo.Console()
-        .WriteTo.File(Path.Combine(logsPath, "api-.log"), rollingInterval: RollingInterval.Day));
+        .Enrich.WithProperty("Environment", context.HostingEnvironment.EnvironmentName)
+        .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj} {Properties:j}{NewLine}{Exception}")
+        .WriteTo.File(
+            Path.Combine(logsPath, "api-.log"),
+            rollingInterval: RollingInterval.Day,
+            retainedFileCountLimit: 30,
+            fileSizeLimitBytes: 50_000_000,
+            rollOnFileSizeLimit: true,
+            shared: true,
+            outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [{SourceContext}] {Message:lj} {Properties:j}{NewLine}{Exception}")
+        .WriteTo.File(
+            Path.Combine(logsPath, "errors-.log"),
+            restrictedToMinimumLevel: LogEventLevel.Warning,
+            rollingInterval: RollingInterval.Day,
+            retainedFileCountLimit: 60,
+            fileSizeLimitBytes: 50_000_000,
+            rollOnFileSizeLimit: true,
+            shared: true,
+            outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [{SourceContext}] {Message:lj} {Properties:j}{NewLine}{Exception}"));
 
     builder.Services.AddControllers();
+    builder.Services.AddResponseCompression(options =>
+    {
+        options.EnableForHttps = true;
+    });
 
     builder.Services.AddEndpointsApiExplorer();
     builder.Services.AddSwaggerGen(options =>
@@ -185,11 +224,36 @@ try
 
     app.UseMiddleware<ExceptionHandlingMiddleware>();
 
+    // Security headers for production hardening
+    app.Use(async (context, next) =>
+    {
+        context.Response.Headers.TryAdd("X-Content-Type-Options", "nosniff");
+        context.Response.Headers.TryAdd("X-Frame-Options", "DENY");
+        context.Response.Headers.TryAdd("Referrer-Policy", "strict-origin-when-cross-origin");
+        context.Response.Headers.TryAdd("X-Permitted-Cross-Domain-Policies", "none");
+        await next();
+    });
+
+    app.UseResponseCompression();
+
     app.UseSerilogRequestLogging(options =>
     {
+        options.MessageTemplate = "HTTP {RequestMethod} {RequestPath} responded {StatusCode} in {Elapsed:0.0000} ms (UserId={UserId}, TraceId={TraceId})";
+        options.GetLevel = (httpContext, _, ex) =>
+        {
+            if (ex != null || httpContext.Response.StatusCode >= 500)
+                return LogEventLevel.Error;
+            if (httpContext.Response.StatusCode >= 400)
+                return LogEventLevel.Warning;
+            if (httpContext.Request.Path.StartsWithSegments("/health"))
+                return LogEventLevel.Verbose;
+            return LogEventLevel.Information;
+        };
         options.EnrichDiagnosticContext = (diagnosticContext, httpContext) =>
         {
             diagnosticContext.Set("TraceId", Activity.Current?.TraceId.ToString() ?? httpContext.TraceIdentifier);
+            diagnosticContext.Set("UserId", httpContext.User?.FindFirstValue(ClaimTypes.NameIdentifier) ?? "anonymous");
+            diagnosticContext.Set("ClientIp", httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown");
             diagnosticContext.Set("RequestHost", httpContext.Request.Host.Value);
             diagnosticContext.Set("RequestScheme", httpContext.Request.Scheme);
         };

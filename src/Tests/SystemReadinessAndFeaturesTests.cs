@@ -1,0 +1,436 @@
+using System.Security.Claims;
+using System.Text;
+using System.Text.Json;
+using Api.Controllers;
+using Api.Middleware;
+using Application.Catalog.Commands.CreateCourse;
+using Application.Catalog.Commands.UpdateCourse;
+using Application.Catalog.Queries.GetCourseBySlug;
+using Application.Common.Interfaces;
+using Application.Learning.Commands.Downloads;
+using Application.Payments.Commands.PayPal;
+using Domain.Catalog;
+using Domain.Learning;
+using Domain.Payments;
+using FluentValidation;
+using FluentValidation.Results;
+using Infrastructure.Caching;
+using Infrastructure.Persistence;
+using Infrastructure.Storage;
+using MediatR;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+
+namespace Tests;
+
+public class SystemReadinessAndFeaturesTests
+{
+    private sealed class FakeHostEnvironment(string environmentName) : IWebHostEnvironment
+    {
+        public string ApplicationName { get; set; } = "ThreeDPlatform.Api";
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public string ContentRootPath { get; set; } = Path.GetTempPath();
+        public string EnvironmentName { get; set; } = environmentName;
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+        public string WebRootPath { get; set; } = Path.GetTempPath();
+    }
+
+    private sealed class StubSender(Func<object, object?> handler) : ISender
+    {
+        public Task<TResponse> Send<TResponse>(IRequest<TResponse> request, CancellationToken cancellationToken = default)
+        {
+            var res = handler(request);
+            return Task.FromResult((TResponse)res!);
+        }
+
+        public Task Send<TRequest>(TRequest request, CancellationToken cancellationToken = default) where TRequest : IRequest
+            => Task.CompletedTask;
+
+        public Task<object?> Send(object request, CancellationToken cancellationToken = default)
+            => Task.FromResult(handler(request));
+
+        public IAsyncEnumerable<TResponse> CreateStream<TResponse>(IStreamRequest<TResponse> request, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+
+        public IAsyncEnumerable<object?> CreateStream(object request, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+    }
+
+    // ─── 1. Course Scene Validation, Storage & Download Token Tests ──────────
+
+    [Theory]
+    [InlineData("scenes/livingroom.zip", "livingroom.zip", true)]
+    [InlineData("scenes/exterior.rar", "exterior.rar", true)]
+    [InlineData("scenes/bad.mp4", "bad.mp4", false)]
+    [InlineData("scenes/bad.exe", "bad.exe", false)]
+    [InlineData("scenes/bad.7z", "bad.7z", false)]
+    public void CreateCourseValidator_ShouldOnlyAllowZipOrRarForScene(string storageKey, string fileName, bool expectedValid)
+    {
+        var validator = new CreateCourseCommandValidator();
+        var cmd = new CreateCourseCommand(
+            Guid.NewGuid(),
+            "Instructor",
+            "3D ArchViz Course",
+            "Learn ArchViz",
+            "Full description",
+            Guid.NewGuid(),
+            CourseLevel.Intermediate,
+            1000m,
+            null,
+            [],
+            "/uploads/images/thumb.png",
+            null,
+            "/uploads/images/scene-preview.png",
+            storageKey,
+            fileName,
+            1024 * 1024);
+
+        var result = validator.Validate(cmd);
+        Assert.Equal(expectedValid, result.IsValid);
+    }
+
+    [Theory]
+    [InlineData("scenes/updated.rar", "updated.rar", true)]
+    [InlineData("scenes/updated.zip", "updated.zip", true)]
+    [InlineData("scenes/updated.blend", "updated.blend", false)]
+    public void UpdateCourseValidator_ShouldOnlyAllowZipOrRarForScene(string storageKey, string fileName, bool expectedValid)
+    {
+        var validator = new UpdateCourseCommandValidator();
+        var cmd = new UpdateCourseCommand(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            null, null, null, null, null, null, null, null, null, null,
+            SceneImageUrl: "/uploads/images/scene.jpg",
+            SceneFileStorageKey: storageKey,
+            SceneFileName: fileName,
+            SceneFileSizeBytes: 2048);
+
+        var result = validator.Validate(cmd);
+        Assert.Equal(expectedValid, result.IsValid);
+    }
+
+    [Fact]
+    public async Task UploadsController_UploadScene_RejectsNonArchiveAndAcceptsZip()
+    {
+        var tempStorage = Path.Combine(Path.GetTempPath(), $"3dplatform-test-{Guid.NewGuid():N}");
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["FileStorage:BasePath"] = tempStorage
+                })
+                .Build();
+
+            var controller = new UploadsController(new FakeHostEnvironment("Development"), config);
+
+            // Reject .mp4
+            await using var mp4Stream = new MemoryStream(Encoding.UTF8.GetBytes("fake-video"));
+            var mp4File = new FormFile(mp4Stream, 0, mp4Stream.Length, "file", "video.mp4");
+            var badResult = await controller.UploadScene(mp4File, CancellationToken.None);
+            Assert.IsType<BadRequestObjectResult>(badResult);
+
+            // Accept .zip
+            await using var zipStream = new MemoryStream(Encoding.UTF8.GetBytes("PK\x03\x04fake-zip-content"));
+            var zipFile = new FormFile(zipStream, 0, zipStream.Length, "file", "villa_scene.zip");
+            var okResult = await controller.UploadScene(zipFile, CancellationToken.None);
+            var ok = Assert.IsType<OkObjectResult>(okResult);
+            var json = JsonSerializer.Serialize(ok.Value);
+            Assert.Contains("scenes/", json);
+            Assert.Contains("villa_scene.zip", json);
+        }
+        finally
+        {
+            if (Directory.Exists(tempStorage))
+                Directory.Delete(tempStorage, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CourseSceneDownloadToken_GrantsEnrolledStudent_AndDeniesStranger()
+    {
+        var dbName = $"SceneDownload_{Guid.NewGuid()}";
+        var catalogOpts = new DbContextOptionsBuilder<CatalogDbContext>().UseInMemoryDatabase(dbName).Options;
+        var learningOpts = new DbContextOptionsBuilder<LearningDbContext>().UseInMemoryDatabase(dbName).Options;
+        var paymentsOpts = new DbContextOptionsBuilder<PaymentsDbContext>().UseInMemoryDatabase(dbName).Options;
+
+        await using var catalogDb = new CatalogDbContext(catalogOpts);
+        await using var learningDb = new LearningDbContext(learningOpts);
+        await using var paymentsDb = new PaymentsDbContext(paymentsOpts);
+
+        var instructorId = Guid.NewGuid();
+        var enrolledStudentId = Guid.NewGuid();
+        var strangerId = Guid.NewGuid();
+        var categoryId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
+
+        catalogDb.Categories.Add(new Category { Id = categoryId, Name = "ArchViz", Slug = "archviz" });
+        catalogDb.Courses.Add(new Course
+        {
+            Id = courseId,
+            Title = "Modern Villa Scene",
+            Slug = "modern-villa-scene",
+            Subtitle = "Sub",
+            Description = "Desc",
+            InstructorId = instructorId,
+            InstructorName = "Adham",
+            CategoryId = categoryId,
+            Price = 500m,
+            Status = CourseStatus.Published,
+            SceneImageUrl = "/uploads/images/villa.jpg",
+            SceneFileStorageKey = "scenes/villa-pack.rar",
+            SceneFileName = "villa-pack.rar",
+            SceneFileSizeBytes = 50_000_000
+        });
+        await catalogDb.SaveChangesAsync();
+
+        learningDb.Enrollments.Add(new Enrollment
+        {
+            StudentId = enrolledStudentId,
+            CourseId = courseId,
+            CourseTitle = "Modern Villa Scene",
+            CourseSlug = "modern-villa-scene",
+            Source = EnrollmentSource.Purchase
+        });
+        await learningDb.SaveChangesAsync();
+
+        var tokenCache = new DbDownloadTokenCache(learningDb);
+        var fileStorage = new MockFileStorage();
+        var handler = new DownloadTokenCommandHandler(learningDb, paymentsDb, catalogDb, tokenCache, fileStorage);
+
+        // Stranger should be denied
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            handler.Handle(new GenerateCourseSceneDownloadTokenCommand(strangerId, courseId), CancellationToken.None));
+
+        // Enrolled student gets valid token
+        var tokenResult = await handler.Handle(
+            new GenerateCourseSceneDownloadTokenCommand(enrolledStudentId, courseId),
+            CancellationToken.None);
+
+        Assert.Equal("villa-pack.rar", tokenResult.FileName);
+        Assert.Equal("scenes/villa-pack.rar", tokenResult.ResourceKey);
+        Assert.StartsWith("/api/progress/download/", tokenResult.DownloadUrl);
+
+        // GetCourseBySlug exposes Scene metadata without exposing private StorageKey
+        var slugHandler = new GetCourseBySlugQueryHandler(catalogDb);
+        var details = await slugHandler.Handle(new GetCourseBySlugQuery("modern-villa-scene"), CancellationToken.None);
+        Assert.NotNull(details);
+        Assert.True(details!.HasSceneFile);
+        Assert.Equal("villa-pack.rar", details.SceneFileName);
+        Assert.Equal("/uploads/images/villa.jpg", details.SceneImageUrl);
+    }
+
+    // ─── 2. PayPal Primary Checkout & Retired Manual Endpoints Tests ─────────
+
+    [Fact]
+    public async Task OrdersController_CheckoutUsesPayPal_AndManualEndpointsReturn410Gone()
+    {
+        var userId = Guid.NewGuid();
+        var orderId = Guid.NewGuid();
+        var sender = new StubSender(req =>
+        {
+            if (req is CreatePayPalOrderCommand)
+            {
+                return CreatePayPalOrderResult.Success(
+                    orderId, "PP-ORDER-999", "https://paypal.com/approve/999", 500m, 10m, "OK");
+            }
+            return null;
+        });
+
+        var controller = new OrdersController(sender)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(
+                    [
+                        new Claim(ClaimTypes.NameIdentifier, userId.ToString()),
+                        new Claim(ClaimTypes.Email, "student@test.com")
+                    ], "TestAuth"))
+                }
+            }
+        };
+
+        var checkoutResult = await controller.Checkout(null, CancellationToken.None);
+        var ok = Assert.IsType<OkObjectResult>(checkoutResult);
+        var payload = JsonSerializer.Serialize(ok.Value);
+        Assert.Contains("PP-ORDER-999", payload);
+        Assert.Contains("PayPal", payload);
+
+        var instructionsRes = Assert.IsType<ObjectResult>(controller.GetInstaPayInstructions());
+        Assert.Equal(StatusCodes.Status410Gone, instructionsRes.StatusCode);
+
+        var receiptRes = Assert.IsType<ObjectResult>(controller.SubmitReceipt(orderId));
+        Assert.Equal(StatusCodes.Status410Gone, receiptRes.StatusCode);
+
+        var uploadRes = Assert.IsType<ObjectResult>(controller.UploadReceipt(orderId));
+        Assert.Equal(StatusCodes.Status410Gone, uploadRes.StatusCode);
+    }
+
+    [Fact]
+    public async Task CapturePayPalOrder_PersistsGatewayEventId_ForWebhookIdempotency()
+    {
+        var dbName = $"PayPalWebhookIdem_{Guid.NewGuid()}";
+        var paymentsOpts = new DbContextOptionsBuilder<PaymentsDbContext>().UseInMemoryDatabase(dbName).Options;
+        var learningOpts = new DbContextOptionsBuilder<LearningDbContext>().UseInMemoryDatabase(dbName).Options;
+        var catalogOpts = new DbContextOptionsBuilder<CatalogDbContext>().UseInMemoryDatabase(dbName).Options;
+
+        await using var paymentsDb = new PaymentsDbContext(paymentsOpts);
+        await using var learningDb = new LearningDbContext(learningOpts);
+        await using var catalogDb = new CatalogDbContext(catalogOpts);
+
+        var studentId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
+        catalogDb.Courses.Add(new Course
+        {
+            Id = courseId,
+            Title = "V-Ray Lighting",
+            Slug = "vray-lighting",
+            Price = 500m,
+            Status = CourseStatus.Published
+        });
+        await catalogDb.SaveChangesAsync();
+
+        var order = new Order
+        {
+            StudentId = studentId,
+            StudentEmail = "student@test.com",
+            TotalBeforeDiscount = 500m,
+            TotalAfterCoupon = 500m,
+            Status = OrderStatus.Pending,
+            Items =
+            [
+                new OrderItem
+                {
+                    CourseId = courseId,
+                    CourseTitle = "V-Ray Lighting",
+                    CourseSlug = "vray-lighting",
+                    InstructorName = "Adham",
+                    UnitPrice = 500m
+                }
+            ]
+        };
+        paymentsDb.Orders.Add(order);
+        paymentsDb.Payments.Add(new Payment
+        {
+            OrderId = order.Id,
+            Gateway = PaymentGateway.PayPal,
+            GatewayRef = "PP-WH-001",
+            Amount = 500m,
+            Status = PaymentStatus.Pending
+        });
+        await paymentsDb.SaveChangesAsync();
+
+        var handler = new CapturePayPalOrderCommandHandler(paymentsDb, learningDb, catalogDb, new FakePayPalService());
+
+        var first = await handler.Handle(
+            new CapturePayPalOrderCommand("PP-WH-001", order.Id, WebhookEventId: "WH-EVENT-123"),
+            CancellationToken.None);
+        Assert.True(first.Succeeded);
+
+        var payment = await paymentsDb.Payments.FirstAsync();
+        Assert.Equal("WH-EVENT-123", payment.GatewayEventId);
+        Assert.Equal(1, await learningDb.Enrollments.CountAsync());
+
+        // Duplicate webhook event must be ignored idempotently
+        var duplicate = await handler.Handle(
+            new CapturePayPalOrderCommand("PP-WH-001", order.Id, WebhookEventId: "WH-EVENT-123"),
+            CancellationToken.None);
+        Assert.True(duplicate.Succeeded);
+        Assert.Contains("idempotent", duplicate.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, await learningDb.Enrollments.CountAsync());
+    }
+
+    // ─── 3. ExceptionHandlingMiddleware Tests ────────────────────────────────
+
+    [Theory]
+    [InlineData("validation", 400)]
+    [InlineData("argument", 400)]
+    [InlineData("unauthorized", 403)]
+    [InlineData("notfound", 404)]
+    [InlineData("concurrency", 409)]
+    [InlineData("invalidop", 409)]
+    [InlineData("http", 502)]
+    [InlineData("timeout", 504)]
+    [InlineData("unknown", 500)]
+    public async Task ExceptionHandlingMiddleware_MapsAllExceptionsToProperProblemDetails(string kind, int expectedStatus)
+    {
+        Exception ex = kind switch
+        {
+            "validation" => new ValidationException([new ValidationFailure("Title", "Title is required")]),
+            "argument" => new ArgumentException("Invalid argument"),
+            "unauthorized" => new UnauthorizedAccessException("Forbidden"),
+            "notfound" => new KeyNotFoundException("Missing"),
+            "concurrency" => new DbUpdateConcurrencyException("Concurrency"),
+            "invalidop" => new InvalidOperationException("Conflict"),
+            "http" => new HttpRequestException("Upstream error"),
+            "timeout" => new TimeoutException("Timed out"),
+            _ => new Exception("Sensitive internal error")
+        };
+
+        var middleware = new ExceptionHandlingMiddleware(
+            _ => throw ex,
+            NullLogger<ExceptionHandlingMiddleware>.Instance,
+            new FakeHostEnvironment("Production"));
+
+        var context = new DefaultHttpContext();
+        context.Response.Body = new MemoryStream();
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(expectedStatus, context.Response.StatusCode);
+        Assert.StartsWith("application/problem+json", context.Response.ContentType);
+
+        context.Response.Body.Position = 0;
+        var body = await new StreamReader(context.Response.Body).ReadToEndAsync();
+        Assert.Contains("traceId", body);
+
+        if (kind == "unknown")
+        {
+            // Production must not leak internal exception message
+            Assert.DoesNotContain("Sensitive internal error", body);
+        }
+    }
+
+    // ─── 4. DistributedCacheService Tests ────────────────────────────────────
+
+    [Fact]
+    public async Task DistributedCacheService_CachesAndInvalidatesValues()
+    {
+        var memoryCache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
+        var cacheService = new DistributedCacheService(memoryCache, NullLogger<DistributedCacheService>.Instance);
+
+        var factoryCalls = 0;
+        var first = await cacheService.GetOrSetAsync("test:key", _ =>
+        {
+            factoryCalls++;
+            return Task.FromResult("cached-value");
+        }, TimeSpan.FromMinutes(5));
+
+        var second = await cacheService.GetOrSetAsync("test:key", _ =>
+        {
+            factoryCalls++;
+            return Task.FromResult("new-value");
+        }, TimeSpan.FromMinutes(5));
+
+        Assert.Equal("cached-value", first);
+        Assert.Equal("cached-value", second);
+        Assert.Equal(1, factoryCalls);
+
+        await cacheService.RemoveAsync("test:key");
+        var afterRemove = await cacheService.GetAsync<string>("test:key");
+        Assert.Null(afterRemove);
+    }
+}
+

@@ -23,6 +23,24 @@ public class Course
     public string? ThumbnailUrl { get; set; }
     public string? PreviewVideoUrl { get; set; }
 
+    // ── Scene (3D project file) ──────────────────────────────────────────
+    /// <summary>
+    /// URL of the scene preview image (stored in public /uploads/images/).
+    /// </summary>
+    public string? SceneImageUrl { get; set; }
+
+    /// <summary>
+    /// Private storage key of the scene archive (.zip / .rar).
+    /// Access is controlled via authenticated download tokens.
+    /// </summary>
+    public string? SceneFileStorageKey { get; set; }
+
+    /// <summary>Original file name of the uploaded scene archive.</summary>
+    public string? SceneFileName { get; set; }
+
+    /// <summary>Size in bytes of the scene archive.</summary>
+    public long? SceneFileSizeBytes { get; set; }
+
     public double AverageRating { get; set; }
     public int TotalReviews { get; set; }
     public int EnrolledStudentsCount { get; set; }

@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -21,6 +21,11 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
     {
         ".zip", ".rar", ".7z", ".pdf", ".blend", ".max", ".fbx", ".obj", ".c4d",
         ".jpg", ".jpeg", ".png", ".psd", ".txt", ".mp4"
+    };
+
+    private static readonly HashSet<string> AllowedSceneExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".zip", ".rar"
     };
 
     /// <summary>
@@ -101,6 +106,49 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
             fileName = file.FileName,
             sizeBytes = file.Length,
             note = "Use POST /api/progress/download-token to generate a time-limited download link."
+        });
+    }
+
+    /// <summary>
+    /// Upload a course Scene archive (.zip or .rar only). Max 500MB.
+    /// Stored in PRIVATE storage (App_Data/storage/scenes) - NOT under wwwroot.
+    /// Access is controlled via authenticated download tokens (/api/progress/courses/{courseId}/scene-download-token).
+    /// </summary>
+    [HttpPost("scene")]
+    [Authorize(Roles = "Instructor,Admin")]
+    [Consumes("multipart/form-data")]
+    [RequestSizeLimit(524288000)] // 500 MB
+    public async Task<IActionResult> UploadScene(IFormFile file, CancellationToken ct)
+    {
+        if (file == null || file.Length == 0)
+            return BadRequest(new { message = "No file provided." });
+
+        if (file.Length > 500L * 1024 * 1024)
+            return BadRequest(new { message = "Scene file size exceeds 500MB limit." });
+
+        var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+        if (!AllowedSceneExtensions.Contains(ext))
+            return BadRequest(new { message = $"Invalid scene file format '{ext}'. Only .zip and .rar archives are allowed." });
+
+        var basePath = configuration["FileStorage:BasePath"]
+            ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage");
+        Directory.CreateDirectory(basePath);
+
+        var storageKey = $"scenes/{Guid.NewGuid():N}{ext}";
+        var filePath = Path.Combine(basePath, storageKey.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
+
+        await using (var stream = new FileStream(filePath, FileMode.Create))
+        {
+            await file.CopyToAsync(stream, ct);
+        }
+
+        return Ok(new
+        {
+            storageKey,
+            fileName = file.FileName,
+            sizeBytes = file.Length,
+            note = "Pass storageKey, fileName, sizeBytes when creating/updating the course. Students download via POST /api/progress/courses/{courseId}/scene-download-token."
         });
     }
 }

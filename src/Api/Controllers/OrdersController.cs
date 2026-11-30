@@ -1,5 +1,5 @@
-using Application.Payments.Commands.Checkout;
 using Application.Payments.Commands.ManualPayment;
+using Application.Payments.Commands.PayPal;
 using Application.Payments.Commands.Refund;
 using Application.Payments.Queries;
 using Application.Common.Interfaces;
@@ -25,124 +25,58 @@ public class OrdersController(ISender sender) : ControllerBase
     private string CurrentUserEmail =>
         User.FindFirstValue(ClaimTypes.Email) ?? string.Empty;
 
-    /// <summary>Get InstaPay payment instructions and account details.</summary>
+    /// <summary>InstaPay manual payment instructions are retired; PayPal is the primary payment gateway.</summary>
     [HttpGet("instapay-instructions")]
     [AllowAnonymous]
-    public async Task<IActionResult> GetInstaPayInstructions(CancellationToken ct)
+    public IActionResult GetInstaPayInstructions()
     {
-        var instructions = await sender.Send(new GetPaymentInstructionsQuery(), ct);
-        return Ok(instructions);
+        return StatusCode(StatusCodes.Status410Gone, new
+        {
+            message = "Manual InstaPay payment is disabled. Please use PayPal checkout (/api/payments/paypal/create-order or /api/orders/checkout)."
+        });
     }
 
-    /// <summary>Checkout — creates an order from current cart, initiates payment.</summary>
+    /// <summary>Checkout — creates an order from current cart and initiates PayPal payment (primary gateway).</summary>
     [HttpPost("checkout")]
-    public async Task<IActionResult> Checkout(CancellationToken ct)
+    public async Task<IActionResult> Checkout([FromBody] CheckoutPayPalRequest? request, CancellationToken ct)
     {
-        var result = await sender.Send(new CheckoutOrderCommand(CurrentUserId, CurrentUserEmail), ct);
+        var result = await sender.Send(
+            new CreatePayPalOrderCommand(CurrentUserId, CurrentUserEmail, request?.ReturnUrl, request?.CancelUrl),
+            ct);
+
         if (!result.Succeeded)
             return BadRequest(new { errors = result.Errors });
 
         return Ok(new
         {
             orderId = result.OrderId,
+            payPalOrderId = result.PayPalOrderId,
+            approvalUrl = result.ApprovalUrl,
             total = result.TotalAfterCoupon,
+            amountInUsd = result.AmountInUsd,
             message = result.Message,
-            paymentMethod = "InstaPay",
-            instructionsUrl = "/api/orders/instapay-instructions"
+            paymentMethod = "PayPal"
         });
     }
 
-    /// <summary>Submit payment receipt via JSON (image URL).</summary>
+    /// <summary>Manual receipt submission is retired. Payments are processed automatically via PayPal.</summary>
     [HttpPost("{id:guid}/receipt")]
-    public async Task<IActionResult> SubmitReceipt(Guid id, [FromBody] SubmitReceiptJsonRequest req, CancellationToken ct)
+    public IActionResult SubmitReceipt(Guid id)
     {
-        var command = new SubmitPaymentReceiptCommand(id, CurrentUserId, req.SenderDetails, req.ReceiptImageUrl);
-        var result = await sender.Send(command, ct);
-        if (!result.Succeeded)
-            return BadRequest(new { errors = result.Errors, message = result.Message });
-
-        return Ok(result);
+        return StatusCode(StatusCodes.Status410Gone, new
+        {
+            message = "Manual receipt submission is disabled. Please complete payment via PayPal."
+        });
     }
 
-    /// <summary>Submit payment receipt via direct image/file upload.</summary>
+    /// <summary>Manual receipt upload is retired. Payments are processed automatically via PayPal.</summary>
     [HttpPost("{id:guid}/receipt/upload")]
-    [Consumes("multipart/form-data")]
-    public async Task<IActionResult> UploadReceipt(
-        Guid id,
-        [FromForm] SubmitReceiptUploadRequest req,
-        [FromServices] IWebHostEnvironment env,
-        CancellationToken ct)
+    public IActionResult UploadReceipt(Guid id)
     {
-        if (req.File == null || req.File.Length == 0)
+        return StatusCode(StatusCodes.Status410Gone, new
         {
-            return BadRequest(new { errors = new[] { "Receipt file is required." } });
-        }
-
-        var ext = Path.GetExtension(req.File.FileName).ToLowerInvariant();
-        var allowedExtensions = new[] { ".jpg", ".jpeg", ".png", ".webp", ".pdf" };
-        if (!allowedExtensions.Contains(ext))
-        {
-            return BadRequest(new { errors = new[] { "Invalid file format. Allowed: JPG, PNG, WEBP, PDF." } });
-        }
-
-        if (req.File.Length > 10 * 1024 * 1024)
-        {
-            return BadRequest(new { errors = new[] { "File size exceeds 10MB limit." } });
-        }
-
-        if (!await HasExpectedReceiptSignatureAsync(req.File, ext, ct))
-        {
-            return BadRequest(new { errors = new[] { "The uploaded file content does not match its declared image or PDF format." } });
-        }
-
-        // Receipts contain personal payment data. Keep them outside wwwroot so
-        // they can only be retrieved through the admin-only endpoint below.
-        var contentRoot = env.ContentRootPath ?? Directory.GetCurrentDirectory();
-        var receiptsDir = Path.Combine(contentRoot, "App_Data", "receipts");
-        Directory.CreateDirectory(receiptsDir);
-        var fileName = $"{Guid.NewGuid():N}{ext}";
-        var filePath = Path.Combine(receiptsDir, fileName);
-
-        try
-        {
-            await using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                await req.File.CopyToAsync(stream, ct);
-            }
-
-            var command = new SubmitPaymentReceiptCommand(id, CurrentUserId, req.SenderDetails, $"receipt:{fileName}");
-            var result = await sender.Send(command, ct);
-
-            if (!result.Succeeded)
-            {
-                System.IO.File.Delete(filePath);
-                return BadRequest(new { errors = result.Errors, message = result.Message });
-            }
-
-            return Ok(result);
-        }
-        catch
-        {
-            if (System.IO.File.Exists(filePath))
-                System.IO.File.Delete(filePath);
-            throw;
-        }
-    }
-
-    private static async Task<bool> HasExpectedReceiptSignatureAsync(IFormFile file, string extension, CancellationToken ct)
-    {
-        var header = new byte[12];
-        await using var stream = file.OpenReadStream();
-        var count = await stream.ReadAsync(header.AsMemory(0, header.Length), ct);
-
-        return extension switch
-        {
-            ".jpg" or ".jpeg" => count >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF,
-            ".png" => count >= 8 && header.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }),
-            ".webp" => count >= 12 && header.AsSpan(0, 4).SequenceEqual("RIFF"u8) && header.AsSpan(8, 4).SequenceEqual("WEBP"u8),
-            ".pdf" => count >= 5 && header.AsSpan(0, 5).SequenceEqual("%PDF-"u8),
-            _ => false
-        };
+            message = "Manual receipt upload is disabled. Please complete payment via PayPal."
+        });
     }
 
     /// <summary>Get all orders for the current student.</summary>
@@ -260,13 +194,6 @@ public class AdminOrdersController(ISender sender, IPaymentsDbContext paymentsDb
     }
 }
 
-public record SubmitReceiptJsonRequest(string SenderDetails, string ReceiptImageUrl);
-
-public class SubmitReceiptUploadRequest
-{
-    public string SenderDetails { get; set; } = string.Empty;
-    public IFormFile File { get; set; } = null!;
-}
-
+public record CheckoutPayPalRequest(string? ReturnUrl = null, string? CancelUrl = null);
 public record RejectPaymentRequest(string Reason);
 public record RefundOrderRequest(string Reason);

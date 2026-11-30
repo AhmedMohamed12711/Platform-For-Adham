@@ -44,7 +44,11 @@ public class InstructorCoursesController(ISender mediator) : ControllerBase
             request.DiscountPrice,
             request.SoftwareTagIds,
             request.ThumbnailUrl,
-            request.PreviewVideoUrl
+            request.PreviewVideoUrl,
+            request.SceneImageUrl,
+            request.SceneFileStorageKey,
+            request.SceneFileName,
+            request.SceneFileSizeBytes
         );
 
         var courseId = await mediator.Send(command);
@@ -62,7 +66,8 @@ public class InstructorCoursesController(ISender mediator) : ControllerBase
             courseId, instructorId,
             request.Title, request.Subtitle, request.Description,
             request.CategoryId, request.Level, request.Price, request.DiscountPrice,
-            request.SoftwareTagIds, request.ThumbnailUrl, request.PreviewVideoUrl
+            request.SoftwareTagIds, request.ThumbnailUrl, request.PreviewVideoUrl,
+            request.SceneImageUrl, request.SceneFileStorageKey, request.SceneFileName, request.SceneFileSizeBytes
         );
         await mediator.Send(command);
         return Ok(new { Message = "Course updated successfully." });
@@ -238,7 +243,11 @@ public record CreateCourseRequest(
     decimal? DiscountPrice,
     List<Guid> SoftwareTagIds,
     string? ThumbnailUrl = null,
-    string? PreviewVideoUrl = null
+    string? PreviewVideoUrl = null,
+    string? SceneImageUrl = null,
+    string? SceneFileStorageKey = null,
+    string? SceneFileName = null,
+    long? SceneFileSizeBytes = null
 );
 
 public record UpdateCourseRequest(
@@ -251,7 +260,11 @@ public record UpdateCourseRequest(
     decimal? DiscountPrice = null,
     List<Guid>? SoftwareTagIds = null,
     string? ThumbnailUrl = null,
-    string? PreviewVideoUrl = null
+    string? PreviewVideoUrl = null,
+    string? SceneImageUrl = null,
+    string? SceneFileStorageKey = null,
+    string? SceneFileName = null,
+    long? SceneFileSizeBytes = null
 );
 
 public record AddSectionRequest(string Title, int Order);

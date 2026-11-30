@@ -15,6 +15,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace Infrastructure;
 
@@ -106,6 +107,10 @@ public static class DependencyInjection
         // Register DbContext as ICmsDbContext
         services.AddScoped<ICmsDbContext>(provider => provider.GetRequiredService<IdentityDbContext>());
 
+        // Distributed Cache (Redis-ready abstraction; uses In-Memory Distributed Cache when Redis is not configured)
+        services.AddDistributedMemoryCache();
+        services.AddSingleton<ICacheService, Infrastructure.Caching.DistributedCacheService>();
+
         // Register services
         services.AddScoped<IJwtTokenGenerator, JwtTokenGenerator>();
         services.AddSingleton<IAuthSettings, AuthSettingsAdapter>();
@@ -139,18 +144,59 @@ public static class DependencyInjection
         return services;
     }
 
+    public static async Task ApplyMigrationsAsync(IServiceProvider serviceProvider)
+    {
+        using var scope = serviceProvider.CreateScope();
+        var logger = scope.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("DatabaseMigrator");
+
+        var contexts = new DbContext[]
+        {
+            scope.ServiceProvider.GetRequiredService<IdentityDbContext>(),
+            scope.ServiceProvider.GetRequiredService<CatalogDbContext>(),
+            scope.ServiceProvider.GetRequiredService<PaymentsDbContext>(),
+            scope.ServiceProvider.GetRequiredService<LearningDbContext>()
+        };
+
+        foreach (var context in contexts)
+        {
+            var contextName = context.GetType().Name;
+            if (!context.Database.IsRelational())
+            {
+                logger?.LogDebug("Skipping migrations for non-relational context {DbContext}", contextName);
+                continue;
+            }
+
+            try
+            {
+                var pending = (await context.Database.GetPendingMigrationsAsync()).ToList();
+                if (pending.Count > 0)
+                {
+                    logger?.LogInformation(
+                        "Applying {Count} pending migration(s) for {DbContext}: {Migrations}",
+                        pending.Count, contextName, string.Join(", ", pending));
+                    await context.Database.MigrateAsync();
+                    logger?.LogInformation("Successfully migrated {DbContext}.", contextName);
+                }
+                else
+                {
+                    logger?.LogDebug("{DbContext} is already up to date.", contextName);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger?.LogError(ex, "Failed to apply migrations for {DbContext}.", contextName);
+                throw;
+            }
+        }
+    }
+
     public static async Task SeedDatabaseAsync(IServiceProvider serviceProvider)
     {
+        await ApplyMigrationsAsync(serviceProvider);
+
         using var scope = serviceProvider.CreateScope();
         var identityContext = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
         var catalogContext = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
-        var paymentsContext = scope.ServiceProvider.GetRequiredService<PaymentsDbContext>();
-        var learningContext = scope.ServiceProvider.GetRequiredService<LearningDbContext>();
-
-        await identityContext.Database.MigrateAsync();
-        await catalogContext.Database.MigrateAsync();
-        await paymentsContext.Database.MigrateAsync();
-        await learningContext.Database.MigrateAsync();
 
         if (!await catalogContext.Categories.AnyAsync())
         {

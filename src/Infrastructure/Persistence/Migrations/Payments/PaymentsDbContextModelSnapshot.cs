@@ -185,6 +185,8 @@ namespace Infrastructure.Persistence.Migrations.Payments
 
                     b.HasIndex("StudentId");
 
+                    b.HasIndex("Status", "CreatedAt");
+
                     b.ToTable("Orders", (string)null);
                 });
 
@@ -247,7 +249,7 @@ namespace Infrastructure.Persistence.Migrations.Payments
                         .HasColumnType("nvarchar(128)");
 
                     b.Property<string>("GatewayRef")
-                        .HasColumnType("nvarchar(max)");
+                        .HasColumnType("nvarchar(450)");
 
                     b.Property<string>("IdempotencyKey")
                         .HasColumnType("nvarchar(450)");
@@ -287,6 +289,8 @@ namespace Infrastructure.Persistence.Migrations.Payments
                         .HasFilter("[IdempotencyKey] IS NOT NULL");
 
                     b.HasIndex("OrderId");
+
+                    b.HasIndex("GatewayRef", "Gateway");
 
                     b.ToTable("Payments", (string)null);
                 });

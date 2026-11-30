@@ -1,4 +1,4 @@
-﻿using Application.Common.Interfaces;
+using Application.Common.Interfaces;
 using Domain.Payments;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -45,6 +45,7 @@ public class PaymentsDbContext(DbContextOptions<PaymentsDbContext> options)
             b.Property(x => x.TotalAfterCoupon).HasPrecision(18, 2);
             b.Property(x => x.CouponDiscountAmount).HasPrecision(18, 2);
             b.HasIndex(x => x.StudentId);
+            b.HasIndex(x => new { x.Status, x.CreatedAt });
         });
 
         builder.Entity<OrderItem>(b =>
@@ -64,6 +65,7 @@ public class PaymentsDbContext(DbContextOptions<PaymentsDbContext> options)
             // Unique index on GatewayEventId - filtered to ignore NULLs (not all payments have webhook events)
             b.HasIndex(x => x.GatewayEventId).IsUnique().HasFilter("[GatewayEventId] IS NOT NULL");
             b.HasIndex(x => x.IdempotencyKey).IsUnique().HasFilter("[IdempotencyKey] IS NOT NULL");
+            b.HasIndex(x => new { x.GatewayRef, x.Gateway });
             b.HasOne(x => x.Order).WithMany(x => x.Payments).HasForeignKey(x => x.OrderId);
         });
 

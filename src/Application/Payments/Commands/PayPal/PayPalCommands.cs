@@ -194,11 +194,26 @@ public class CreatePayPalOrderCommandHandler(
             }
             await learningDbContext.SaveChangesAsync(cancellationToken);
 
-            foreach (var catCourse in catalogCourses.Values)
+            var freeCourseIds = catalogCourses.Keys.ToList();
+            if (catalogDbContext.Database.IsRelational())
             {
-                catCourse.EnrolledStudentsCount++;
+                await catalogDbContext.Courses
+                    .Where(c => freeCourseIds.Contains(c.Id))
+                    .ExecuteUpdateAsync(
+                        s => s.SetProperty(c => c.EnrolledStudentsCount, c => c.EnrolledStudentsCount + 1),
+                        cancellationToken);
             }
-            await catalogDbContext.SaveChangesAsync(cancellationToken);
+            else
+            {
+                var trackedCourses = await catalogDbContext.Courses
+                    .Where(c => freeCourseIds.Contains(c.Id))
+                    .ToListAsync(cancellationToken);
+                foreach (var catCourse in trackedCourses)
+                {
+                    catCourse.EnrolledStudentsCount++;
+                }
+                await catalogDbContext.SaveChangesAsync(cancellationToken);
+            }
 
             paymentsDbContext.CartItems.RemoveRange(cart.Items.ToList());
             cart.CouponId = null;
@@ -323,7 +338,7 @@ public class CapturePayPalOrderCommandHandler(
         }
 
         // Idempotency: already paid
-        if (payment.Status == PaymentStatus.Succeeded && order.Status == OrderStatus.Paid)
+        if (order.Status == OrderStatus.Paid || payment.Status == PaymentStatus.Succeeded)
         {
             return CapturePayPalOrderResult.Success(
                 order.Id, request.PayPalOrderId, payment.GatewayRef ?? string.Empty,
@@ -348,6 +363,10 @@ public class CapturePayPalOrderCommandHandler(
 
         payment.Status = PaymentStatus.Succeeded;
         payment.ProcessedAt = DateTime.UtcNow;
+        if (!string.IsNullOrWhiteSpace(request.WebhookEventId))
+        {
+            payment.GatewayEventId = request.WebhookEventId;
+        }
         if (!string.IsNullOrWhiteSpace(captureResult.CaptureId))
         {
             payment.GatewayRef = captureResult.CaptureId;
@@ -374,20 +393,25 @@ public class CapturePayPalOrderCommandHandler(
             }
         }
 
-        // Increment enrolled students count
+        // Increment enrolled students count (atomic SQL update on relational DB to prevent lost updates)
         var courseIds = order.Items.Select(i => i.CourseId).ToList();
-        var courses = await catalogDb.Courses
-            .Where(c => courseIds.Contains(c.Id))
-            .ToListAsync(cancellationToken);
+        var isRelational = paymentsDb.Database.IsRelational() && paymentsDb.Database.CurrentTransaction is null;
 
-        foreach (var course in courses)
+        if (!isRelational)
         {
-            course.EnrolledStudentsCount++;
+            var courses = await catalogDb.Courses
+                .Where(c => courseIds.Contains(c.Id))
+                .ToListAsync(cancellationToken);
+
+            foreach (var course in courses)
+            {
+                course.EnrolledStudentsCount++;
+            }
         }
 
         // Atomic commit across DbContexts
         var paymentsDatabase = paymentsDb.Database;
-        if (paymentsDatabase.IsRelational() && paymentsDatabase.CurrentTransaction is null)
+        if (isRelational)
         {
             await using var dbTx = await paymentsDatabase.BeginTransactionAsync(cancellationToken);
             try
@@ -400,7 +424,11 @@ public class CapturePayPalOrderCommandHandler(
 
                 await paymentsDb.SaveChangesAsync(cancellationToken);
                 await learningDb.SaveChangesAsync(cancellationToken);
-                await catalogDb.SaveChangesAsync(cancellationToken);
+                await catalogDb.Courses
+                    .Where(c => courseIds.Contains(c.Id))
+                    .ExecuteUpdateAsync(
+                        s => s.SetProperty(c => c.EnrolledStudentsCount, c => c.EnrolledStudentsCount + 1),
+                        cancellationToken);
 
                 await dbTx.CommitAsync(cancellationToken);
             }

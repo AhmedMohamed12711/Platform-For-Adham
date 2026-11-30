@@ -1,4 +1,4 @@
-﻿using System.Security.Claims;
+using System.Security.Claims;
 using Application.Learning.Commands.Certificates;
 using Application.Learning.Commands.Downloads;
 using Application.Learning.Commands.Progress;
@@ -84,6 +84,20 @@ public class LearningController(ISender mediator) : ControllerBase
     {
         var userId = GetUserId();
         var command = new GenerateDownloadTokenCommand(userId, request.CourseId, request.LessonId, request.AssetId);
+        var result = await mediator.Send(command);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Generate a single-use, time-limited secure download token for a course's Scene archive (.zip / .rar).
+    /// </summary>
+    [HttpPost("courses/{courseId:guid}/scene-download-token")]
+    [Authorize]
+    public async Task<IActionResult> GenerateSceneDownloadToken(Guid courseId)
+    {
+        var userId = GetUserId();
+        var isAdmin = User.IsInRole("Admin");
+        var command = new GenerateCourseSceneDownloadTokenCommand(userId, courseId, isAdmin);
         var result = await mediator.Send(command);
         return Ok(result);
     }
