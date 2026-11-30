@@ -62,19 +62,4 @@ public class WebhookController(ISender sender, IPayPalService payPalService, ILo
             return Ok(new { status = "error_handled" });
         }
     }
-
-    /// <summary>Generic webhook for legacy gateways.</summary>
-    [HttpPost("{gateway}")]
-    public IActionResult ProcessWebhook(string gateway)
-    {
-        if (gateway.Equals("paypal", StringComparison.OrdinalIgnoreCase))
-        {
-            return BadRequest("Use /api/payments/webhook/paypal for PayPal webhooks.");
-        }
-
-        return StatusCode(StatusCodes.Status410Gone, new
-        {
-            message = "Online payment webhooks for this gateway are disabled."
-        });
-    }
 }

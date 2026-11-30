@@ -1,9 +1,8 @@
 using Application.Payments.Commands.AddToCart;
 using Application.Payments.Commands.CartActions;
-using Application.Payments.Commands.Checkout;
 using Application.Payments.Commands.Coupons;
 using Application.Payments.Commands.Enrollments;
-using Application.Payments.Commands.Webhook;
+using Application.Payments.Commands.PayPal;
 using Application.Payments.Queries;
 using Application.Common.Interfaces;
 using Domain.Catalog;
@@ -36,7 +35,6 @@ public class PaymentsTests
         services.AddScoped<ILearningProgressDbContext>(p => p.GetRequiredService<LearningDbContext>());
         services.AddScoped<ICatalogDbContext>(p => p.GetRequiredService<CatalogDbContext>());
         services.AddScoped<IIdentityDbContext>(p => p.GetRequiredService<IdentityDbContext>());
-        services.AddScoped<IPaymentGateway, Infrastructure.Payments.MockPaymentGateway>();
         return services.BuildServiceProvider();
     }
 
@@ -196,51 +194,6 @@ public class PaymentsTests
 
     // ─── Test 5: Full Checkout Flow (Gateway-Based) ────────────────────────────
 
-    [Fact]
-    public async Task Checkout_ShouldCreatePendingInstaPayOrder()
-    {
-        var sp = BuildServiceProvider(Guid.NewGuid().ToString());
-
-        await SeedCatalogCourses(sp,
-            (Course1, "3ds Max Basics", "3ds-max-basics", 199.99m, 149.99m),
-            (Course2, "Corona Renderer Pro", "corona-renderer-pro", 299.99m, null));
-
-        await AddCourseToCart(sp, Student1, Course1);
-        await AddCourseToCart(sp, Student1, Course2);
-
-        using var scope = sp.CreateScope();
-        var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
-        var learningDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
-        var catalogDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb).Handle(
-            new CheckoutOrderCommand(Student1, "student@test.com"), CancellationToken.None);
-
-        Assert.True(result.Succeeded);
-        Assert.NotNull(result.OrderId);
-
-        var order = await paymentsDb.Orders.Include(o => o.Items).AsNoTracking()
-            .FirstOrDefaultAsync(o => o.Id == result.OrderId);
-
-        Assert.NotNull(order);
-        Assert.Equal(OrderStatus.Pending, order.Status); // Pending until webhook confirms
-        Assert.Equal(2, order.Items.Count);
-
-        // Enrollments NOT granted yet (pending payment)
-        var enrollments = await learningDb.Enrollments.AsNoTracking()
-            .Where(e => e.StudentId == Student1).ToListAsync();
-        Assert.Empty(enrollments);
-
-        // Payment record created
-        var payment = await paymentsDb.Payments.AsNoTracking()
-            .FirstOrDefaultAsync(p => p.OrderId == order.Id);
-        Assert.NotNull(payment);
-        Assert.Equal(PaymentStatus.Pending, payment.Status);
-
-        var cart = await paymentsDb.Carts.Include(c => c.Items).AsNoTracking()
-            .FirstOrDefaultAsync(c => c.StudentId == Student1);
-        Assert.Empty(cart!.Items);
-    }
-
     // ─── Test 6: Checkout With Coupon ─────────────────────────────────────────
 
     [Fact]
@@ -270,10 +223,10 @@ public class PaymentsTests
         using var checkoutScope = sp.CreateScope();
         var paymentsDb = checkoutScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
         var learningDb = checkoutScope.ServiceProvider.GetRequiredService<ILearningDbContext>();
-
         var catalogDb = checkoutScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb).Handle(
-            new CheckoutOrderCommand(Student1, "student@test.com"), CancellationToken.None);
+        var result = await new CreatePayPalOrderCommandHandler(
+            paymentsDb, learningDb, catalogDb, new StubPayPalService()).Handle(
+            new CreatePayPalOrderCommand(Student1, "student@test.com"), CancellationToken.None);
 
         Assert.True(result.Succeeded);
 
@@ -443,8 +396,9 @@ public class PaymentsTests
         var paymentsDb = checkoutScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
         var learningDb = checkoutScope.ServiceProvider.GetRequiredService<ILearningDbContext>();
         var catalogDb2 = checkoutScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb2).Handle(
-            new CheckoutOrderCommand(Student1, "student@test.com"), CancellationToken.None);
+        var result = await new CreatePayPalOrderCommandHandler(
+            paymentsDb, learningDb, catalogDb2, new StubPayPalService()).Handle(
+            new CreatePayPalOrderCommand(Student1, "student@test.com"), CancellationToken.None);
 
         Assert.True(result.Succeeded);
         Assert.Equal(250m, result.TotalAfterCoupon);
@@ -486,111 +440,12 @@ public class PaymentsTests
         var paymentsDb = checkoutScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
         var learningDb = checkoutScope.ServiceProvider.GetRequiredService<ILearningDbContext>();
         var catalogDb = checkoutScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-        var result = await new CheckoutOrderCommandHandler(paymentsDb, learningDb, catalogDb).Handle(
-            new CheckoutOrderCommand(Student1, "student@test.com"), CancellationToken.None);
+        var result = await new CreatePayPalOrderCommandHandler(
+            paymentsDb, learningDb, catalogDb, new StubPayPalService()).Handle(
+            new CreatePayPalOrderCommand(Student1, "student@test.com"), CancellationToken.None);
 
         Assert.False(result.Succeeded);
         Assert.Contains("inactive", result.Errors[0], StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public async Task Webhook_InvalidSignature_ShouldRejectWithoutStateChange()
-    {
-        var sp = BuildServiceProvider(Guid.NewGuid().ToString());
-
-        using var scope = sp.CreateScope();
-        var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
-        var learningDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
-        var catalogDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-
-        var order = new Order
-        {
-            StudentId = Student1,
-            StudentEmail = "student@test.com",
-            Status = OrderStatus.Pending,
-            TotalBeforeDiscount = 100m,
-            TotalAfterCoupon = 100m
-        };
-        var payment = new Payment
-        {
-            Order = order,
-            Gateway = PaymentGateway.Paymob,
-            GatewayRef = "GW-INVALID",
-            Amount = 100m,
-            Status = PaymentStatus.Pending
-        };
-        paymentsDb.Orders.Add(order);
-        paymentsDb.Payments.Add(payment);
-        await paymentsDb.SaveChangesAsync();
-
-        var handler = new ProcessWebhookCommandHandler(
-            paymentsDb, learningDb, catalogDb,
-            new StaticPaymentGateway(new WebhookVerificationResult(false, order.Id, "GW-INVALID", true, 100m, "{}")));
-
-        var result = await handler.Handle(
-            new ProcessWebhookCommand(PaymentGateway.Paymob, "{}", "bad-signature"),
-            CancellationToken.None);
-
-        Assert.False(result.Succeeded);
-        Assert.Equal(OrderStatus.Pending, order.Status);
-        Assert.Equal(PaymentStatus.Pending, payment.Status);
-        Assert.Empty(await learningDb.Enrollments.AsNoTracking().ToListAsync());
-    }
-
-    [Fact]
-    public async Task Webhook_DuplicatePaidEvent_ShouldGrantEnrollmentOnce()
-    {
-        var sp = BuildServiceProvider(Guid.NewGuid().ToString());
-        await SeedCatalogCourses(sp, (Course1, "Webhook Course", "webhook-course", 100m, null));
-
-        using var scope = sp.CreateScope();
-        var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
-        var learningDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
-        var catalogDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
-
-        var order = new Order
-        {
-            StudentId = Student1,
-            StudentEmail = "student@test.com",
-            Status = OrderStatus.Pending,
-            TotalBeforeDiscount = 100m,
-            TotalAfterCoupon = 100m,
-            Items =
-            {
-                new OrderItem
-                {
-                    CourseId = Course1,
-                    CourseTitle = "Webhook Course",
-                    CourseSlug = "webhook-course",
-                    InstructorName = "Adham",
-                    UnitPrice = 100m
-                }
-            }
-        };
-        var payment = new Payment
-        {
-            Order = order,
-            Gateway = PaymentGateway.Paymob,
-            GatewayRef = "GW-PAID",
-            Amount = 100m,
-            Status = PaymentStatus.Pending
-        };
-        paymentsDb.Orders.Add(order);
-        paymentsDb.Payments.Add(payment);
-        await paymentsDb.SaveChangesAsync();
-
-        var handler = new ProcessWebhookCommandHandler(
-            paymentsDb, learningDb, catalogDb,
-            new StaticPaymentGateway(new WebhookVerificationResult(true, order.Id, "GW-PAID", true, 100m, "{}")));
-
-        var first = await handler.Handle(new ProcessWebhookCommand(PaymentGateway.Paymob, "{}", "valid"), CancellationToken.None);
-        var second = await handler.Handle(new ProcessWebhookCommand(PaymentGateway.Paymob, "{}", "valid"), CancellationToken.None);
-
-        Assert.True(first.Succeeded);
-        Assert.True(second.Succeeded);
-        Assert.Equal(OrderStatus.Paid, order.Status);
-        Assert.Equal(PaymentStatus.Succeeded, payment.Status);
-        Assert.Equal(1, await learningDb.Enrollments.CountAsync(e => e.StudentId == Student1 && e.CourseId == Course1));
     }
 
     [Fact]
@@ -771,28 +626,26 @@ public class PaymentsTests
         }
     }
 
-    private sealed class StaticPaymentGateway(WebhookVerificationResult verificationResult) : IPaymentGateway
+    private sealed class StubPayPalService : IPayPalService
     {
-        public PaymentGateway GatewayType => PaymentGateway.Paymob;
-
-        public Task<InitiatePaymentResult> InitiatePaymentAsync(
+        public Task<PayPalOrderResult> CreateOrderAsync(
             Guid orderId,
-            decimal amount,
-            string customerEmail,
+            decimal amountInEgp,
             string description,
+            string? customReturnUrl = null,
+            string? customCancelUrl = null,
             CancellationToken cancellationToken = default) =>
-            Task.FromResult(new InitiatePaymentResult(true, "https://pay.test", "key", verificationResult.GatewayRef, null));
+            Task.FromResult(new PayPalOrderResult(true, $"PP-{orderId:N}", "https://paypal.test/approve", Math.Round(amountInEgp / 50m, 2), null));
 
-        public Task<WebhookVerificationResult> VerifyWebhookAsync(
-            string payload,
-            string? signature,
+        public Task<PayPalCaptureResult> CaptureOrderAsync(
+            string payPalOrderId,
             CancellationToken cancellationToken = default) =>
-            Task.FromResult(verificationResult);
+            Task.FromResult(new PayPalCaptureResult(true, payPalOrderId, "CAP-1", "COMPLETED", 10m, null));
 
-        public Task<RefundResult> RefundAsync(
-            string gatewayRef,
-            decimal amount,
+        public Task<bool> VerifyWebhookSignatureAsync(
+            string requestBody,
+            IDictionary<string, string> headers,
             CancellationToken cancellationToken = default) =>
-            Task.FromResult(new RefundResult(true, "refund", null));
+            Task.FromResult(true);
     }
 }

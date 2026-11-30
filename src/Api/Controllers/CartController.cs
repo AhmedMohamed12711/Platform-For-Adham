@@ -1,6 +1,5 @@
 using Application.Payments.Commands.AddToCart;
 using Application.Payments.Commands.CartActions;
-using Application.Payments.Commands.Checkout;
 using Application.Payments.Queries;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;

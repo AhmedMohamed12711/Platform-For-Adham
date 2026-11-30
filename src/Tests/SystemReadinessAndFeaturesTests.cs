@@ -257,10 +257,10 @@ public class SystemReadinessAndFeaturesTests
         Assert.Equal("/uploads/images/villa.jpg", details.SceneImageUrl);
     }
 
-    // ─── 2. PayPal Primary Checkout & Retired Manual Endpoints Tests ─────────
+    // ─── 2. PayPal Primary Checkout Tests ───────────────────────────────────
 
     [Fact]
-    public async Task OrdersController_CheckoutUsesPayPal_AndManualEndpointsReturn410Gone()
+    public async Task OrdersController_CheckoutUsesPayPal()
     {
         var userId = Guid.NewGuid();
         var orderId = Guid.NewGuid();
@@ -294,15 +294,6 @@ public class SystemReadinessAndFeaturesTests
         var payload = JsonSerializer.Serialize(ok.Value);
         Assert.Contains("PP-ORDER-999", payload);
         Assert.Contains("PayPal", payload);
-
-        var instructionsRes = Assert.IsType<ObjectResult>(controller.GetInstaPayInstructions());
-        Assert.Equal(StatusCodes.Status410Gone, instructionsRes.StatusCode);
-
-        var receiptRes = Assert.IsType<ObjectResult>(controller.SubmitReceipt(orderId));
-        Assert.Equal(StatusCodes.Status410Gone, receiptRes.StatusCode);
-
-        var uploadRes = Assert.IsType<ObjectResult>(controller.UploadReceipt(orderId));
-        Assert.Equal(StatusCodes.Status410Gone, uploadRes.StatusCode);
     }
 
     [Fact]

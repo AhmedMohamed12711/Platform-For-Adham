@@ -119,6 +119,6 @@ public class RefundOrderCommandHandler(
                 await catalogDb.SaveChangesAsync(cancellationToken);
         }
 
-        return RefundOrderResult.Success($"Refund recorded. Send {order.TotalAfterCoupon} manually via InstaPay. {enrollments.Count} enrollment(s) revoked. Reason: {request.Reason}");
+        return RefundOrderResult.Success($"Refund recorded for amount {order.TotalAfterCoupon}. {enrollments.Count} enrollment(s) revoked. Reason: {request.Reason}");
     }
 }

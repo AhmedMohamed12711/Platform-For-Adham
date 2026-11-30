@@ -69,17 +69,6 @@ public static class DependencyInjection
         services.AddScoped<IDownloadTokenCache, Infrastructure.Storage.DbDownloadTokenCache>();
         services.AddSingleton<IFileScanner, Infrastructure.Storage.NoOpFileScanner>();
 
-        // Payment gateway: MockPaymentGateway only in Development.
-        // Other environments get a fail-closed gateway until a real adapter is wired.
-        if (environment?.IsDevelopment() == true)
-        {
-            services.AddScoped<IPaymentGateway, Infrastructure.Payments.MockPaymentGateway>();
-        }
-        else
-        {
-            services.AddScoped<IPaymentGateway, Infrastructure.Payments.RejectAllPaymentGateway>();
-        }
-
         // ASP.NET Core Identity setup
         services.AddSingleton<ILookupNormalizer, UpperInvariantLookupNormalizer>();
 
@@ -97,9 +86,6 @@ public static class DependencyInjection
         // Bind EmailSettings
         services.Configure<Infrastructure.Email.EmailSettings>(configuration.GetSection(Infrastructure.Email.EmailSettings.SectionName));
         services.AddScoped<IEmailSender, Infrastructure.Email.SmtpEmailSender>();
-
-        // Bind InstaPaySettings
-        services.Configure<Application.Payments.Models.InstaPaySettings>(configuration.GetSection(Application.Payments.Models.InstaPaySettings.SectionName));
 
         // Bind PayPalSettings & Register PayPal Gateway
         services.Configure<Application.Payments.Models.PayPalSettings>(configuration.GetSection(Application.Payments.Models.PayPalSettings.SectionName));

@@ -57,13 +57,6 @@ public record CouponDto(
     bool IsActive
 );
 
-public record CheckoutResultDto(
-    Guid OrderId,
-    decimal TotalAfterCoupon,
-    string Message,
-    string? PaymentRedirectUrl
-);
-
 public record EnrollmentDto(
     Guid Id,
     Guid StudentId,
@@ -73,33 +66,4 @@ public record EnrollmentDto(
     DateTime GrantedAt,
     DateTime? ExpiresAt,
     bool IsActive
-);
-
-public record InstaPaySettingsDto(
-    string AccountHandle,
-    string PhoneNumber,
-    string PaymentLink,
-    string AccountName,
-    string Instructions
-);
-
-public record PendingManualPaymentDto(
-    Guid OrderId,
-    Guid PaymentId,
-    Guid StudentId,
-    string StudentEmail,
-    decimal Amount,
-    OrderStatus OrderStatus,
-    PaymentStatus PaymentStatus,
-    string? ReceiptImageUrl,
-    string? SenderDetails,
-    DateTime CreatedAt,
-    IReadOnlyList<OrderItemDto> Items
-);
-
-public record SubmitReceiptResultDto(
-    bool Succeeded,
-    Guid OrderId,
-    string Message,
-    IReadOnlyList<string> Errors
 );
