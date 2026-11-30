@@ -8,6 +8,10 @@ namespace Infrastructure.Caching;
 /// <summary>
 /// Resilient distributed cache service wrapping <see cref="IDistributedCache"/>.
 /// Degrades gracefully to database fallback if the cache backend is temporarily unavailable.
+///
+/// Cache key versioning: all keys are prefixed with "v1:" to allow cache invalidation on deployments.
+/// NOTE: This implementation assumes a single-server deployment (IDistributedCache backed by IMemoryCache).
+/// For multi-server deployments, replace IDistributedCache with a Redis-backed implementation.
 /// </summary>
 public class DistributedCacheService(
     IDistributedCache distributedCache,
@@ -19,16 +23,26 @@ public class DistributedCacheService(
     };
 
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(5);
+    private const string CacheVersion = "v1";
+
+    // Sentinel value stored in cache to represent a known null/empty result.
+    // Prevents "cache stampede" on repeated lookups for things that don't exist.
+    private const string NullSentinel = "__null__";
+
+    private static string VersionedKey(string key) =>
+        key.StartsWith(CacheVersion + ":", StringComparison.Ordinal) ? key : $"{CacheVersion}:{key}";
 
     public async Task<T?> GetAsync<T>(string key, CancellationToken cancellationToken = default)
     {
         try
         {
-            var bytes = await distributedCache.GetAsync(key, cancellationToken);
+            var bytes = await distributedCache.GetAsync(VersionedKey(key), cancellationToken);
             if (bytes == null || bytes.Length == 0)
-            {
                 return default;
-            }
+
+            var json = System.Text.Encoding.UTF8.GetString(bytes);
+            if (json == NullSentinel)
+                return default;
 
             return JsonSerializer.Deserialize<T>(bytes, SerializerOptions);
         }
@@ -43,13 +57,22 @@ public class DistributedCacheService(
     {
         try
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(value, SerializerOptions);
             var options = new DistributedCacheEntryOptions
             {
                 AbsoluteExpirationRelativeToNow = ttl ?? DefaultTtl
             };
 
-            await distributedCache.SetAsync(key, bytes, options, cancellationToken);
+            byte[] bytes;
+            if (value is null)
+            {
+                bytes = System.Text.Encoding.UTF8.GetBytes(NullSentinel);
+            }
+            else
+            {
+                bytes = JsonSerializer.SerializeToUtf8Bytes(value, SerializerOptions);
+            }
+
+            await distributedCache.SetAsync(VersionedKey(key), bytes, options, cancellationToken);
         }
         catch (Exception ex)
         {
@@ -63,26 +86,61 @@ public class DistributedCacheService(
         TimeSpan? ttl = null,
         CancellationToken cancellationToken = default)
     {
-        var cached = await GetAsync<T>(key, cancellationToken);
-        if (cached is not null)
+        try
         {
-            return cached;
+            var vKey = VersionedKey(key);
+            var bytes = await distributedCache.GetAsync(vKey, cancellationToken);
+            if (bytes != null && bytes.Length > 0)
+            {
+                var json = System.Text.Encoding.UTF8.GetString(bytes);
+                if (json == NullSentinel)
+                    return default!;
+
+                var cached = JsonSerializer.Deserialize<T>(bytes, SerializerOptions);
+                if (cached is not null)
+                    return cached;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Cache read failed for key {CacheKey}. Calling factory.", key);
         }
 
         var value = await factory(cancellationToken);
-        if (value is not null)
+
+        // Cache even null results (as sentinel) to prevent cache stampede on missing data
+        try
         {
-            await SetAsync(key, value, ttl, cancellationToken);
+            var options = new DistributedCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = ttl ?? DefaultTtl
+            };
+
+            byte[] bytes;
+            if (value is null)
+            {
+                bytes = System.Text.Encoding.UTF8.GetBytes(NullSentinel);
+            }
+            else
+            {
+                bytes = JsonSerializer.SerializeToUtf8Bytes(value, SerializerOptions);
+            }
+
+            await distributedCache.SetAsync(VersionedKey(key), bytes, options, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Cache write failed for key {CacheKey}. Continuing without caching.", key);
         }
 
-        return value;
+        return value!;
     }
 
     public async Task RemoveAsync(string key, CancellationToken cancellationToken = default)
     {
         try
         {
-            await distributedCache.RemoveAsync(key, cancellationToken);
+            await distributedCache.RemoveAsync(VersionedKey(key), cancellationToken);
         }
         catch (Exception ex)
         {
@@ -90,4 +148,3 @@ public class DistributedCacheService(
         }
     }
 }
-

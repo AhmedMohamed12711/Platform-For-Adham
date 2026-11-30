@@ -20,8 +20,9 @@ public interface ICacheService
 
 public static class CacheKeys
 {
-    public const string CategoriesAll = "catalog:categories:all";
-    public const string SoftwareTagsAll = "catalog:software-tags:all";
-    public static string CourseBySlug(string slug) => $"catalog:course:slug:{slug.ToLowerInvariant()}";
+    private const string V = "v1";
+    public static string CategoriesAll => $"{V}:catalog:categories:all";
+    public static string SoftwareTagsAll => $"{V}:catalog:software-tags:all";
+    public static string CourseBySlug(string slug) => $"{V}:catalog:course:slug:{slug.ToLowerInvariant()}";
 }
 
