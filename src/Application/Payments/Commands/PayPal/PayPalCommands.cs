@@ -350,6 +350,13 @@ public class CapturePayPalOrderCommandHandler(
                 "Payment was already captured and processed successfully.");
         }
 
+        // Prevent status regression from terminal states
+        if (order.Status == OrderStatus.Cancelled || order.Status == OrderStatus.Failed || order.Status == OrderStatus.Refunded)
+        {
+            return CapturePayPalOrderResult.Failure(
+                $"Order is in terminal state '{order.Status}' and cannot be captured.");
+        }
+
         // Call PayPal Capture API
         var captureResult = await payPalService.CaptureOrderAsync(request.PayPalOrderId, cancellationToken);
         if (!captureResult.Succeeded)

@@ -1,25 +1,35 @@
 using Domain.Payments;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Application.Common.Interfaces;
 
 namespace Infrastructure.BackgroundJobs;
 
 /// <summary>
-/// Cancels Pending orders that have been open longer than 30 minutes.
-/// Also decrements Coupon.UsedCount when a coupon was applied to the cancelled order.
+/// Cancels Pending orders older than Orders:PendingExpiryMinutes (default 120 min)
+/// and PendingVerification orders older than Orders:PendingVerificationExpiryHours (default 72h).
+/// Also decrements Coupon.UsedCount when a coupon was applied to a cancelled order.
 /// Separated from CertificateIssuingJob — a certificate job must not expire orders.
 /// </summary>
 public class OrderExpiryJob(
     IPaymentsDbContext paymentsDb,
-    ILogger<OrderExpiryJob> logger)
+    ILogger<OrderExpiryJob> logger,
+    IConfiguration? configuration = null)
 {
     public async Task CancelExpiredPendingOrdersAsync()
     {
-        var cutoff = DateTime.UtcNow.AddMinutes(-30);
+        var pendingMinutes = configuration?.GetValue<int?>("Orders:PendingExpiryMinutes") ?? 120;
+        var pendingVerificationHours = configuration?.GetValue<int?>("Orders:PendingVerificationExpiryHours") ?? 72;
+
+        var pendingCutoff = DateTime.UtcNow.AddMinutes(-pendingMinutes);
+        var verificationCutoff = DateTime.UtcNow.AddHours(-pendingVerificationHours);
+
         var orders = await paymentsDb.Orders
             .Include(o => o.Payments)
-            .Where(o => o.Status == OrderStatus.Pending && o.CreatedAt <= cutoff)
+            .Where(o =>
+                (o.Status == OrderStatus.Pending && o.CreatedAt <= pendingCutoff) ||
+                (o.Status == OrderStatus.PendingVerification && o.CreatedAt <= verificationCutoff))
             .ToListAsync();
 
         if (orders.Count == 0)
@@ -37,7 +47,8 @@ public class OrderExpiryJob(
         foreach (var order in orders)
         {
             order.Status = OrderStatus.Cancelled;
-            foreach (var payment in order.Payments.Where(p => p.Status == PaymentStatus.Pending))
+            foreach (var payment in order.Payments.Where(p =>
+                p.Status == PaymentStatus.Pending || p.Status == PaymentStatus.PendingVerification))
             {
                 payment.Status = PaymentStatus.Cancelled;
                 payment.ProcessedAt = DateTime.UtcNow;

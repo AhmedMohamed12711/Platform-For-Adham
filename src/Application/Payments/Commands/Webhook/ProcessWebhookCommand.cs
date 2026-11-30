@@ -92,6 +92,13 @@ public class ProcessWebhookCommandHandler(
             return new WebhookProcessResult(false, "Order not found.");
         }
 
+        // Prevent status regression from terminal states
+        if (order.Status == OrderStatus.Cancelled || order.Status == OrderStatus.Failed || order.Status == OrderStatus.Refunded)
+        {
+            return new WebhookProcessResult(false,
+                $"Order is in terminal state '{order.Status}' and cannot be transitioned.");
+        }
+
         // Store raw webhook payload for audit
         payment.WebhookPayload = verification.RawPayload;
         payment.ProcessedAt = DateTime.UtcNow;

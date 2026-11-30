@@ -613,7 +613,7 @@ public class PaymentsTests
             Status = OrderStatus.Pending,
             TotalBeforeDiscount = 100m,
             TotalAfterCoupon = 100m,
-            CreatedAt = DateTime.UtcNow.AddMinutes(-31),
+            CreatedAt = DateTime.UtcNow.AddMinutes(-121),
             Payments =
             {
                 new Payment
@@ -665,7 +665,7 @@ public class PaymentsTests
             TotalBeforeDiscount = 100m,
             TotalAfterCoupon = 50m,
             CouponId = coupon.Id,
-            CreatedAt = DateTime.UtcNow.AddMinutes(-35),
+            CreatedAt = DateTime.UtcNow.AddMinutes(-125),
             Payments =
             {
                 new Payment
