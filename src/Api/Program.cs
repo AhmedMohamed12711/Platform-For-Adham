@@ -247,6 +247,12 @@ try
         job => job.CancelExpiredPendingOrdersAsync(),
         "*/5 * * * *");
 
+    // Reconciliation: capture PayPal orders where the approval callback was missed
+    recurringJobs.AddOrUpdate<OrderReconciliationJob>(
+        "paypal-order-reconciliation",
+        job => job.ReconcilePendingPayPalOrdersAsync(),
+        "*/15 * * * *");
+
     app.UseMiddleware<ExceptionHandlingMiddleware>();
 
     // Security headers for production hardening
