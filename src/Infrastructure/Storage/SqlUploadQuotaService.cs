@@ -132,3 +132,4 @@ public class SqlUploadQuotaService(ICatalogDbContext db) : IUploadQuotaService
     private static string QuotaExceededMessage(long dailyLimitBytes) =>
         $"Daily upload quota ({dailyLimitBytes / (1024 * 1024)} MB) exceeded.";
 }
+

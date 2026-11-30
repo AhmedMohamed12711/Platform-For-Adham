@@ -14,3 +14,4 @@ public interface IUploadQuotaService
     /// </summary>
     Task<string?> TryConsumeAsync(Guid userId, long bytes, long dailyLimitBytes, CancellationToken ct = default);
 }
+

@@ -10,3 +10,4 @@ public class UploadQuotaUsage
     public DateTime DayUtc { get; set; }
     public long BytesUsed { get; set; }
 }
+
