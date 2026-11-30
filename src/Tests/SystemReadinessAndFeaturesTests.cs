@@ -140,14 +140,41 @@ public class SystemReadinessAndFeaturesTests
             var badResult = await controller.UploadScene(mp4File, CancellationToken.None);
             Assert.IsType<BadRequestObjectResult>(badResult);
 
-            // Accept .zip
-            await using var zipStream = new MemoryStream(Encoding.UTF8.GetBytes("PK\x03\x04fake-zip-content"));
+            // Accept valid .zip
+            await using var zipStream = new MemoryStream();
+            using (var archive = new System.IO.Compression.ZipArchive(zipStream, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var entry = archive.CreateEntry("scene/villa.fbx");
+                await using var entryStream = entry.Open();
+                await entryStream.WriteAsync(Encoding.UTF8.GetBytes("fbx-scene-data"));
+            }
+            zipStream.Position = 0;
+
             var zipFile = new FormFile(zipStream, 0, zipStream.Length, "file", "villa_scene.zip");
             var okResult = await controller.UploadScene(zipFile, CancellationToken.None);
             var ok = Assert.IsType<OkObjectResult>(okResult);
             var json = JsonSerializer.Serialize(ok.Value);
             Assert.Contains("scenes/", json);
             Assert.Contains("villa_scene.zip", json);
+
+            // Reject executable masquerading as .zip (magic-byte check)
+            await using var exeStream = new MemoryStream("MZfake-exe"u8.ToArray());
+            var exeFile = new FormFile(exeStream, 0, exeStream.Length, "file", "malware.zip");
+            var exeResult = await controller.UploadScene(exeFile, CancellationToken.None);
+            Assert.IsType<BadRequestObjectResult>(exeResult);
+
+            // Reject .zip with path traversal entry
+            await using var traversalStream = new MemoryStream();
+            using (var archive = new System.IO.Compression.ZipArchive(traversalStream, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var entry = archive.CreateEntry("../../evil.txt");
+                await using var entryStream = entry.Open();
+                await entryStream.WriteAsync("evil"u8.ToArray());
+            }
+            traversalStream.Position = 0;
+            var traversalFile = new FormFile(traversalStream, 0, traversalStream.Length, "file", "traversal.zip");
+            var traversalResult = await controller.UploadScene(traversalFile, CancellationToken.None);
+            Assert.IsType<BadRequestObjectResult>(traversalResult);
         }
         finally
         {

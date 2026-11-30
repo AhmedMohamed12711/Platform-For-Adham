@@ -67,6 +67,7 @@ public static class DependencyInjection
             services.AddSingleton<IFileStorage, Infrastructure.Storage.LocalDiskFileStorage>();
         }
         services.AddScoped<IDownloadTokenCache, Infrastructure.Storage.DbDownloadTokenCache>();
+        services.AddSingleton<IFileScanner, Infrastructure.Storage.NoOpFileScanner>();
 
         // Payment gateway: MockPaymentGateway only in Development.
         // Other environments get a fail-closed gateway until a real adapter is wired.

@@ -1,18 +1,28 @@
+using System.IO.Compression;
+using System.Security.Claims;
+using Application.Common.Interfaces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Configuration;
-using System.IO;
 
 namespace Api.Controllers;
 
 [ApiController]
 [Route("api/uploads")]
-[Authorize]
-public class UploadsController(IWebHostEnvironment env, IConfiguration configuration) : ControllerBase
+[Authorize(Roles = "Instructor,Admin")]
+public class UploadsController(
+    IWebHostEnvironment env,
+    IConfiguration configuration,
+    IFileScanner? fileScanner = null,
+    ICacheService? cacheService = null) : ControllerBase
 {
+    private const int MaxZipEntries = 10_000;
+    private const long DefaultMaxUncompressedZipBytes = 2L * 1024 * 1024 * 1024; // 2 GB
+    private const long DefaultDailyQuotaBytes = 2L * 1024 * 1024 * 1024; // 2 GB/day
+
     private static readonly HashSet<string> AllowedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".jpg", ".jpeg", ".png", ".webp", ".gif"
@@ -30,7 +40,7 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
     };
 
     /// <summary>
-    /// Upload an image (course thumbnail, user avatar, blog image). Max 5MB.
+    /// Upload an image (course thumbnail, scene preview, blog image). Max 5MB.
     /// Images are stored publicly under wwwroot/uploads/images.
     /// </summary>
     [HttpPost("image")]
@@ -48,6 +58,22 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
         if (!AllowedImageExtensions.Contains(ext))
             return BadRequest(new { message = "Invalid image type. Allowed: JPG, PNG, WEBP, GIF." });
 
+        var quotaError = await CheckAndIncrementDailyQuotaAsync(file.Length, ct);
+        if (quotaError != null)
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = quotaError });
+
+        await using var stream = file.OpenReadStream();
+        if (!await HasValidMagicBytesAsync(stream, ext, ct))
+            return BadRequest(new { message = "File content does not match its declared image format." });
+
+        if (fileScanner != null)
+        {
+            stream.Position = 0;
+            var scan = await fileScanner.ScanAsync(stream, file.FileName, ct);
+            if (!scan.IsClean)
+                return BadRequest(new { message = $"File rejected by security scanner ({scan.ThreatName ?? "threat detected"})." });
+        }
+
         var webRoot = env.WebRootPath ?? Path.Combine(AppContext.BaseDirectory, "wwwroot");
         var targetDir = Path.Combine(webRoot, "uploads", "images");
         Directory.CreateDirectory(targetDir);
@@ -55,9 +81,10 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
         var fileName = $"{Guid.NewGuid():N}{ext}";
         var filePath = Path.Combine(targetDir, fileName);
 
-        await using (var stream = new FileStream(filePath, FileMode.Create))
+        stream.Position = 0;
+        await using (var target = new FileStream(filePath, FileMode.Create))
         {
-            await file.CopyToAsync(stream, ct);
+            await stream.CopyToAsync(target, ct);
         }
 
         var url = $"/uploads/images/{fileName}";
@@ -70,7 +97,6 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
     /// Access is controlled via authenticated download tokens (/api/progress/download-token).
     /// </summary>
     [HttpPost("asset")]
-    [Authorize(Roles = "Instructor,Admin")]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(209715200)] // 200 MB
     [EnableRateLimiting("UploadLimiter")]
@@ -86,8 +112,30 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
         if (!AllowedAssetExtensions.Contains(ext))
             return BadRequest(new { message = $"File format '{ext}' is not supported." });
 
-        // SECURITY: Store assets in private App_Data/storage - never in wwwroot.
-        // Files here are NOT accessible via static file middleware.
+        var quotaError = await CheckAndIncrementDailyQuotaAsync(file.Length, ct);
+        if (quotaError != null)
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = quotaError });
+
+        await using var stream = file.OpenReadStream();
+        if (!await HasValidMagicBytesAsync(stream, ext, ct))
+            return BadRequest(new { message = $"File content does not match its declared '{ext}' format or contains disallowed executable signatures." });
+
+        if (ext == ".zip")
+        {
+            stream.Position = 0;
+            var zipError = ValidateZipArchive(stream);
+            if (zipError != null)
+                return BadRequest(new { message = zipError });
+        }
+
+        if (fileScanner != null)
+        {
+            stream.Position = 0;
+            var scan = await fileScanner.ScanAsync(stream, file.FileName, ct);
+            if (!scan.IsClean)
+                return BadRequest(new { message = $"File rejected by security scanner ({scan.ThreatName ?? "threat detected"})." });
+        }
+
         var basePath = configuration["FileStorage:BasePath"]
             ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage");
         Directory.CreateDirectory(basePath);
@@ -96,13 +144,12 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
         var filePath = Path.Combine(basePath, storageKey.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
 
-        await using (var stream = new FileStream(filePath, FileMode.Create))
+        stream.Position = 0;
+        await using (var target = new FileStream(filePath, FileMode.Create))
         {
-            await file.CopyToAsync(stream, ct);
+            await stream.CopyToAsync(target, ct);
         }
 
-        // Return storageKey - this is what gets stored in LessonAsset.StorageKey
-        // and is used by the download token flow (/api/progress/download-token)
         return Ok(new
         {
             storageKey,
@@ -118,7 +165,6 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
     /// Access is controlled via authenticated download tokens (/api/progress/courses/{courseId}/scene-download-token).
     /// </summary>
     [HttpPost("scene")]
-    [Authorize(Roles = "Instructor,Admin")]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(524288000)] // 500 MB
     [EnableRateLimiting("UploadLimiter")]
@@ -134,6 +180,30 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
         if (!AllowedSceneExtensions.Contains(ext))
             return BadRequest(new { message = $"Invalid scene file format '{ext}'. Only .zip and .rar archives are allowed." });
 
+        var quotaError = await CheckAndIncrementDailyQuotaAsync(file.Length, ct);
+        if (quotaError != null)
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = quotaError });
+
+        await using var stream = file.OpenReadStream();
+        if (!await HasValidMagicBytesAsync(stream, ext, ct))
+            return BadRequest(new { message = $"File content does not match its declared '{ext}' archive format." });
+
+        if (ext == ".zip")
+        {
+            stream.Position = 0;
+            var zipError = ValidateZipArchive(stream);
+            if (zipError != null)
+                return BadRequest(new { message = zipError });
+        }
+
+        if (fileScanner != null)
+        {
+            stream.Position = 0;
+            var scan = await fileScanner.ScanAsync(stream, file.FileName, ct);
+            if (!scan.IsClean)
+                return BadRequest(new { message = $"File rejected by security scanner ({scan.ThreatName ?? "threat detected"})." });
+        }
+
         var basePath = configuration["FileStorage:BasePath"]
             ?? Path.Combine(AppContext.BaseDirectory, "App_Data", "storage");
         Directory.CreateDirectory(basePath);
@@ -142,9 +212,10 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
         var filePath = Path.Combine(basePath, storageKey.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
 
-        await using (var stream = new FileStream(filePath, FileMode.Create))
+        stream.Position = 0;
+        await using (var target = new FileStream(filePath, FileMode.Create))
         {
-            await file.CopyToAsync(stream, ct);
+            await stream.CopyToAsync(target, ct);
         }
 
         return Ok(new
@@ -154,5 +225,109 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
             sizeBytes = file.Length,
             note = "Pass storageKey, fileName, sizeBytes when creating/updating the course. Students download via POST /api/progress/courses/{courseId}/scene-download-token."
         });
+    }
+
+    private async Task<string?> CheckAndIncrementDailyQuotaAsync(long bytes, CancellationToken ct)
+    {
+        if (cacheService == null)
+            return null;
+
+        var userId = User?.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (string.IsNullOrWhiteSpace(userId))
+            return null;
+
+        var quotaLimit = configuration.GetValue<long?>("Uploads:DailyQuotaBytes") ?? DefaultDailyQuotaBytes;
+        if (quotaLimit <= 0)
+            return null;
+
+        var key = $"v1:upload-quota:{userId}:{DateTime.UtcNow:yyyyMMdd}";
+        var current = await cacheService.GetAsync<long?>(key, ct) ?? 0L;
+        if (current + bytes > quotaLimit)
+            return $"Daily upload quota ({quotaLimit / (1024 * 1024)} MB) exceeded.";
+
+        await cacheService.SetAsync(key, current + bytes, TimeSpan.FromDays(1), ct);
+        return null;
+    }
+
+    private static async Task<bool> HasValidMagicBytesAsync(Stream stream, string ext, CancellationToken ct)
+    {
+        var buffer = new byte[16];
+        stream.Position = 0;
+        var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+        stream.Position = 0;
+
+        if (read < 2)
+            return false;
+
+        // Reject Windows PE executables (MZ), ELF binaries, and shell shebangs regardless of extension
+        if ((buffer[0] == 0x4D && buffer[1] == 0x5A) || // MZ
+            (read >= 4 && buffer[0] == 0x7F && buffer[1] == 0x45 && buffer[2] == 0x4C && buffer[3] == 0x46) || // \x7FELF
+            (buffer[0] == 0x23 && buffer[1] == 0x21)) // #!
+        {
+            return false;
+        }
+
+        return ext switch
+        {
+            ".jpg" or ".jpeg" => read >= 3 && buffer[0] == 0xFF && buffer[1] == 0xD8 && buffer[2] == 0xFF,
+            ".png" => read >= 8 && buffer[0] == 0x89 && buffer[1] == 0x50 && buffer[2] == 0x4E && buffer[3] == 0x47
+                              && buffer[4] == 0x0D && buffer[5] == 0x0A && buffer[6] == 0x1A && buffer[7] == 0x0A,
+            ".gif" => read >= 4 && buffer[0] == 0x47 && buffer[1] == 0x49 && buffer[2] == 0x46 && buffer[3] == 0x38,
+            ".webp" => read >= 12 && buffer[0] == 0x52 && buffer[1] == 0x49 && buffer[2] == 0x46 && buffer[3] == 0x46
+                                  && buffer[8] == 0x57 && buffer[9] == 0x45 && buffer[10] == 0x42 && buffer[11] == 0x50,
+            ".zip" => read >= 4 && buffer[0] == 0x50 && buffer[1] == 0x4B
+                              && ((buffer[2] == 0x03 && buffer[3] == 0x04)
+                               || (buffer[2] == 0x05 && buffer[3] == 0x06)
+                               || (buffer[2] == 0x07 && buffer[3] == 0x08)),
+            ".rar" => read >= 6 && buffer[0] == 0x52 && buffer[1] == 0x61 && buffer[2] == 0x72
+                              && buffer[3] == 0x21 && buffer[4] == 0x1A && buffer[5] == 0x07,
+            ".7z" => read >= 6 && buffer[0] == 0x37 && buffer[1] == 0x7A && buffer[2] == 0xBC
+                             && buffer[3] == 0xAF && buffer[4] == 0x27 && buffer[5] == 0x1C,
+            ".pdf" => read >= 4 && buffer[0] == 0x25 && buffer[1] == 0x50 && buffer[2] == 0x44 && buffer[3] == 0x46,
+            ".mp4" => read >= 8 && buffer[4] == 0x66 && buffer[5] == 0x74 && buffer[6] == 0x79 && buffer[7] == 0x70,
+            // 3D project files (.blend, .max, .fbx, .obj, .c4d, .psd, .txt): verified not executable above
+            _ => true
+        };
+    }
+
+    private string? ValidateZipArchive(Stream stream)
+    {
+        var maxUncompressed = configuration.GetValue<long?>("Uploads:MaxUncompressedZipBytes")
+            ?? DefaultMaxUncompressedZipBytes;
+
+        try
+        {
+            using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+
+            if (archive.Entries.Count > MaxZipEntries)
+                return $"ZIP archive contains too many entries ({archive.Entries.Count} > {MaxZipEntries}).";
+
+            long totalUncompressed = 0;
+            foreach (var entry in archive.Entries)
+            {
+                var fullName = entry.FullName;
+                if (string.IsNullOrEmpty(fullName))
+                    continue;
+
+                if (fullName.Contains("..", StringComparison.Ordinal) ||
+                    fullName.StartsWith('/') ||
+                    fullName.StartsWith('\\') ||
+                    Path.IsPathRooted(fullName) ||
+                    fullName.Contains(':'))
+                {
+                    return $"ZIP archive contains unsafe entry path '{fullName}'.";
+                }
+
+                totalUncompressed += entry.Length;
+                if (totalUncompressed > maxUncompressed)
+                    return $"ZIP uncompressed size exceeds allowed limit ({maxUncompressed / (1024 * 1024)} MB).";
+            }
+
+            return null;
+        }
+        catch (InvalidDataException)
+        {
+            return "Corrupted or invalid ZIP archive.";
+        }
     }
 }
