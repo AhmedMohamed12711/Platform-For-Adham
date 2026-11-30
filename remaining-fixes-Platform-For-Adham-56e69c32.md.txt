@@ -1,0 +1,77 @@
+# Remaining fixes after commit 35de27f (Platform-For-Adham)
+
+Scope: only what is still missing or newly broken. Everything else in the earlier plan was reviewed and is accepted. Do not touch working code outside these items. Reviewed by reading code only; nothing was built or run by the reviewer.
+
+Note: the newest commit (35de27f, "seed Category FK and isolate test IDs") only changed `src/Tests/Integration/MoneyPathIntegrationTests.cs`. It did not touch any item below, so all of them are still open.
+
+## How to work
+- One commit per item. Do not weaken or delete tests to make them pass.
+- At the end, report per item: files changed, commands run, real output (not a summary).
+
+## R1 (P0) Migrations are never run in production
+**Problem:** `.github/workflows/ci-cd.yml` ~line 151 sets `Database:ApplyMigrationsOnStartup = $false` for production. The code has a `--migrate` mode (`src/Api/Program.cs:244`, calls `DependencyInjection.ApplyMigrationsAsync`, `DependencyInjection.cs:134`). The workflow never calls it. There is no backup step. Result: new schema changes never reach production and a fresh production DB stays empty. Note that the migration `20261130103635_AddPaymentsPerformanceIndexes` will not be applied either.
+
+**Required change (pick one, in order of preference):**
+1. Add a pipeline step before the deploy/restart that (a) takes a database backup, then (b) runs the migration: `dotnet <published Api.dll> --migrate` with `MONOSTAR_CONNECTION_STRING` set as an environment variable, then (c) fails the pipeline if the exit code is non-zero. Use the same connection string secret the deploy uses.
+2. If the host does not allow a DB connection from the CI runner: generate an idempotent SQL script per DbContext (`dotnet ef migrations script --idempotent`, for Identity, Catalog, Payments, Learning) as a pipeline artifact and document the manual apply step in README. In this case keep the backup as a documented manual step.
+3. Until one of these exists, set `ApplyMigrationsOnStartup = $true` so production is not stuck.
+
+Also add a "Database migrations" section to `README.md`: how to run `--migrate`, how to back up, how to roll back.
+
+**Acceptance:**
+- A pipeline run shows the backup step and the migration step before the deploy step, in order.
+- Running `--migrate` twice in a row succeeds the second time with no changes (idempotent).
+- Against an empty SQL Server, `--migrate` creates all four schemas/contexts, including the `AddPaymentsPerformanceIndexes` indexes.
+- README documents the procedure.
+
+## R2 (P0) Duplicate webhook handling still not race-safe
+**Problem:** `PaymentConcurrencyHelper.IsGatewayEventIdUniqueViolation` (`src/Application/Payments/Services/PaymentConcurrencyHelper.cs:7`) exists but nothing calls it. In `CapturePayPalOrderCommandHandler` (`src/Application/Payments/Commands/PayPal/PayPalCommands.cs`), the duplicate check at ~line 333-343 is a read (`AnyAsync`) followed by a write (`payment.GatewayEventId = ...` ~line 380, `SaveChangesAsync` ~line 403). Two webhook deliveries at the same time both pass the check, and the second one hits the unique index on `Payments.GatewayEventId`. There is no `catch (DbUpdateException)`, so it falls to the generic mapping in `ExceptionHandlingMiddleware.cs:165` and PayPal gets an error and retries.
+
+**Required change:**
+- Wrap the transactional block (~lines 390-440) in `try/catch (DbUpdateException ex) when (PaymentConcurrencyHelper.IsGatewayEventIdUniqueViolation(ex))`.
+- In the catch: roll back the transaction, detach/clear the tracked entities (or reload with a fresh query), and return the same idempotent success result used at line 341 ("Duplicate webhook event ignored (idempotent)"). Do not rethrow. Log at Information level.
+- Do the same for the non-relational branch (`isRelational == false`, used by in-memory tests) if it can hit the same case.
+- Check that `IsGatewayEventIdUniqueViolation` really matches SQL Server error numbers 2601 and 2627 and the index name for `GatewayEventId`. Fix it if not.
+
+**Tests (required, the old webhook tests were deleted with no replacement):**
+- Duplicate sequential webhook: second call returns success, one Payment succeeded, exactly one Enrollment, enrolled count incremented once.
+- Concurrent duplicate webhook (two tasks with the same `WebhookEventId`, use the SQL Server Testcontainers fixture): both return success, one Enrollment, no exception escapes.
+- Invalid webhook signature: rejected with no state change (this was a deleted test; recreate it against the PayPal path).
+
+**Acceptance:** the three tests exist and pass; `grep -rn IsGatewayEventIdUniqueViolation src` shows a real call site outside the helper and tests.
+
+## R3 (P0) Old seeded admin may still exist in the production DB
+**Problem:** The new seeding code is correct (`src/Infrastructure/DependencyInjection.cs:257-320`: demo users only when `Seed:EnableDemoUsers` is true; production admin only from `ADMIN_EMAIL` / `ADMIN_PASSWORD`). But if the production DB ever ran the old code, `admin@3dplatform.com` / `Admin@123456` (and the instructor and student demo accounts) already exist there. The new code does not remove them, and line ~297 skips creating the new admin when any admin already exists (`GetUsersInRoleAsync(Roles.Admin)`).
+
+**Required change:**
+- Add a one-time, opt-in cleanup in `SeedUsersAsync`: when `Seed:RemoveLegacyDemoUsers` is true and `Seed:EnableDemoUsers` is false, delete or lock out (set `LockoutEnd` to max value and remove from roles) any user whose email is exactly `admin@3dplatform.com`, `instructor@3dplatform.com` or `student@3dplatform.com`, then continue to the normal "create admin from env" logic. Log a warning with the count removed. Never log passwords.
+- Order matters: the cleanup must run before the `existingAdmins` check at ~line 297.
+- Add `RemoveLegacyDemoUsers = $true` to the production config block in `ci-cd.yml` (`Seed = @{ ... }`) for the first deploy only; add a comment to set it back to false after one successful deploy.
+- Owner action (not code): confirm in the production DB that those three users are gone and that the new admin can log in with the new strong `ADMIN_PASSWORD`.
+
+**Acceptance:** a test seeds a user with the legacy admin email and role, runs seeding with the flag on, and asserts the user can no longer log in and a new admin is created from the configured values.
+
+## R4 (P1) Old passwords still in `src/Api/Api.http`
+**Problem:** `src/Api/Api.http:1-8` still holds `Admin@123456`, `Instructor@123456`, `Student@123456` and the production host URL. The plan's check `grep -rn "Admin@123456" src` is therefore not clean.
+
+**Required change:** replace the three password variables and email variables with placeholders (`PASTE_PASSWORD`, etc.), or move them to an `http-client.private.env.json` that is in `.gitignore`. Keep the comment "never commit real values".
+
+**Acceptance:** `grep -rn "Admin@123456\|Instructor@123456\|Student@123456" .` outside the plan markdown file and `.git` returns nothing.
+
+## R5 (P1) Smoke test and workflow follow-ups
+Check these in `.github/workflows/ci-cd.yml` and fix only if they are not already true:
+- The smoke test step fails the pipeline (non-zero exit) when any check fails, and retries `/health/ready` for up to about 2 minutes after the deploy before failing.
+- The deploy step is skipped on pull requests and only runs on `main`.
+- No secret value is echoed in logs (no `echo $env:...`, no `-Verbose` on commands that print config).
+
+**Acceptance:** list in the report, per bullet, the line number that proves it.
+
+## Review checklist (for when the changes come back)
+1. Pipeline order: backup, migrate, deploy, smoke test. Any failure stops the run.
+2. `--migrate` on an empty DB creates everything; running it again changes nothing.
+3. Two concurrent webhooks with the same event id: one enrollment, both calls return success.
+4. The three recreated webhook/duplicate tests exist and are not skipped.
+5. Legacy demo accounts cannot log in after the first deploy with the cleanup flag; new admin works.
+6. `grep` for the three old passwords returns nothing outside the plan file.
+7. Test count is not lower than before without a written reason; no `[Fact(Skip=...)]` added.
+8. Owner confirms (outside the code): PayPal client secret and JWT secret were rotated; GitHub secrets set (`ADMIN_EMAIL`, `ADMIN_PASSWORD`, `PAYPAL_WEBHOOK_ID`, `EGP_TO_USD_RATE`, connection string, SMTP).

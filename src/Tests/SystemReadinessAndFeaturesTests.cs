@@ -368,6 +368,41 @@ public class SystemReadinessAndFeaturesTests
         Assert.True(duplicate.Succeeded);
         Assert.Contains("idempotent", duplicate.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(1, await learningDb.Enrollments.CountAsync());
+        Assert.Equal(PaymentStatus.Succeeded, payment.Status);
+        var updatedCourse = await catalogDb.Courses.FirstAsync(c => c.Id == courseId);
+        Assert.Equal(1, updatedCourse.EnrolledStudentsCount);
+    }
+
+    [Fact]
+    public async Task ProcessPayPalWebhook_InvalidSignature_RejectsWithoutStateChange()
+    {
+        var senderCalled = false;
+        var sender = new StubSender(_ =>
+        {
+            senderCalled = true;
+            return null;
+        });
+
+        var controller = new WebhookController(
+            sender,
+            new FakeInvalidSignaturePayPalService(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<WebhookController>.Instance)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    Request =
+                    {
+                        Body = new MemoryStream(System.Text.Encoding.UTF8.GetBytes("""{"id":"EVT-BAD","event_type":"CHECKOUT.ORDER.APPROVED","resource":{"id":"PP-1"}}"""))
+                    }
+                }
+            }
+        };
+
+        var result = await controller.ProcessPayPalWebhook(CancellationToken.None);
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.False(senderCalled);
     }
 
     // ─── 3. ExceptionHandlingMiddleware Tests ────────────────────────────────
@@ -452,6 +487,24 @@ public class SystemReadinessAndFeaturesTests
         await cacheService.RemoveAsync("test:key");
         var afterRemove = await cacheService.GetAsync<string>("test:key");
         Assert.Null(afterRemove);
+    }
+
+    private sealed class FakeInvalidSignaturePayPalService : IPayPalService
+    {
+        public Task<PayPalOrderResult> CreateOrderAsync(
+            Guid orderId, decimal amountInEgp, string description,
+            string? customReturnUrl = null, string? customCancelUrl = null,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PayPalOrderResult(true, "PP-1", "https://paypal.test", 10m, null));
+
+        public Task<PayPalCaptureResult> CaptureOrderAsync(
+            string payPalOrderId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PayPalCaptureResult(true, payPalOrderId, "CAP-1", "COMPLETED", 10m, null));
+
+        public Task<bool> VerifyWebhookSignatureAsync(
+            string requestBody,
+            IDictionary<string, string> headers,
+            CancellationToken cancellationToken = default) => Task.FromResult(false);
     }
 }
 

@@ -21,8 +21,6 @@ namespace Tests.Integration;
 [Collection("SqlServer")]
 public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLifetime
 {
-    private static readonly Guid DefaultCategoryId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
-
     private ServiceProvider? _sp;
 
     public Task InitializeAsync()
@@ -44,17 +42,7 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
         using var scope = _sp!.CreateScope();
         var catalogDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
 
-        if (!await catalogDb.Categories.AnyAsync(c => c.Id == DefaultCategoryId))
-        {
-            catalogDb.Categories.Add(new Category
-            {
-                Id = DefaultCategoryId,
-                Name = "3D Architecture",
-                Slug = "3d-architecture"
-            });
-            await catalogDb.SaveChangesAsync();
-        }
-
+        // Category is seeded once in SqlServerFixture.InitializeAsync to avoid parallel-insert race.
         if (!await catalogDb.Courses.AnyAsync(c => c.Id == courseId))
         {
             catalogDb.Courses.Add(new Course
@@ -66,7 +54,7 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
                 Description = "desc",
                 InstructorId = Guid.NewGuid(),
                 InstructorName = "Instructor",
-                CategoryId = DefaultCategoryId,
+                CategoryId = SqlServerFixture.DefaultCategoryId,
                 Price = price,
                 DiscountPrice = discountPrice,
                 Status = CourseStatus.Published
@@ -235,6 +223,77 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
         var pDb = verifyScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
         var order = await pDb.Orders.FirstAsync(o => o.Id == orderId);
         Assert.Equal(OrderStatus.Paid, order.Status);
+
+        var cDb = verifyScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+        var course = await cDb.Courses.FirstAsync(c => c.Id == courseId);
+        Assert.Equal(1, course.EnrolledStudentsCount);
+    }
+
+    /// <summary>
+    /// Concurrent duplicate webhook: two tasks racing with the same WebhookEventId
+    /// must both return success, produce exactly one Enrollment, increment count once,
+    /// and never throw an unhandled exception.
+    /// </summary>
+    [Fact]
+    public async Task Capture_ConcurrentDuplicateWebhook_GrantsEnrollmentOnceWithoutException()
+    {
+        var studentId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
+
+        await SeedCatalogCourse(courseId, 180m);
+        await AddToCart(studentId, courseId);
+
+        Guid orderId;
+        string payPalOrderId;
+        using (var scope = _sp!.CreateScope())
+        {
+            var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
+            var learningDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
+            var catalogDb  = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+
+            var createResult = await new CreatePayPalOrderCommandHandler(
+                paymentsDb, learningDb, catalogDb, MakePayPal()).Handle(
+                new CreatePayPalOrderCommand(studentId, "student@test.com"),
+                CancellationToken.None);
+
+            Assert.True(createResult.Succeeded, string.Join(", ", createResult.Errors));
+            orderId = createResult.OrderId!.Value;
+            payPalOrderId = createResult.PayPalOrderId!;
+        }
+
+        var sharedEventId = $"WH-CONCURRENT-{orderId:N}";
+        var barrier = new SemaphoreSlim(0, 2);
+
+        async Task<CapturePayPalOrderResult> RunCaptureAsync()
+        {
+            using var scope = _sp!.CreateScope();
+            var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
+            var learningDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
+            var catalogDb  = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+
+            var handler = new CapturePayPalOrderCommandHandler(
+                paymentsDb, learningDb, catalogDb, MakePayPal(), null);
+
+            await barrier.WaitAsync();
+            return await handler.Handle(
+                new CapturePayPalOrderCommand(payPalOrderId, orderId, sharedEventId),
+                CancellationToken.None);
+        }
+
+        var task1 = Task.Run(RunCaptureAsync);
+        var task2 = Task.Run(RunCaptureAsync);
+        barrier.Release(2);
+
+        var results = await Task.WhenAll(task1, task2);
+        Assert.All(results, r => Assert.True(r.Succeeded, string.Join(", ", r.Errors)));
+
+        using var verifyScope = _sp!.CreateScope();
+        var lDb = verifyScope.ServiceProvider.GetRequiredService<ILearningDbContext>();
+        Assert.Equal(1, await lDb.Enrollments.CountAsync(e => e.StudentId == studentId && e.CourseId == courseId));
+
+        var cDb = verifyScope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+        var course = await cDb.Courses.FirstAsync(c => c.Id == courseId);
+        Assert.Equal(1, course.EnrolledStudentsCount);
     }
 
     /// <summary>
@@ -305,6 +364,9 @@ public class SqlServerCollection : ICollectionFixture<SqlServerFixture> { }
 /// </summary>
 public sealed class SqlServerFixture : IAsyncLifetime
 {
+    /// <summary>Shared category used by all tests to satisfy Course FK.</summary>
+    public static readonly Guid DefaultCategoryId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
+
     private MsSqlContainer? _container;
     private string _connectionString = string.Empty;
     public string ConnectionString => _connectionString;
@@ -322,6 +384,19 @@ public sealed class SqlServerFixture : IAsyncLifetime
         await scope.ServiceProvider.GetRequiredService<PaymentsDbContext>().Database.MigrateAsync();
         await scope.ServiceProvider.GetRequiredService<LearningDbContext>().Database.MigrateAsync();
         await scope.ServiceProvider.GetRequiredService<CatalogDbContext>().Database.MigrateAsync();
+
+        // Seed shared reference data once so parallel tests don't race on FK inserts
+        var catalogDb = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
+        if (!await catalogDb.Categories.AnyAsync(c => c.Id == DefaultCategoryId))
+        {
+            catalogDb.Categories.Add(new Category
+            {
+                Id = DefaultCategoryId,
+                Name = "3D Architecture",
+                Slug = "3d-architecture"
+            });
+            await catalogDb.SaveChangesAsync();
+        }
     }
 
     public async Task DisposeAsync()

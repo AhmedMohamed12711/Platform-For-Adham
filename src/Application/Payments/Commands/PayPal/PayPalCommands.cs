@@ -7,6 +7,7 @@ using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace Application.Payments.Commands.PayPal;
 
@@ -303,7 +304,8 @@ public class CapturePayPalOrderCommandHandler(
     ILearningDbContext learningDb,
     ICatalogDbContext catalogDb,
     IPayPalService payPalService,
-    IEnrollmentService? enrollmentService = null)
+    IEnrollmentService? enrollmentService = null,
+    ILogger<CapturePayPalOrderCommandHandler>? logger = null)
     : IRequestHandler<CapturePayPalOrderCommand, CapturePayPalOrderResult>
 {
     public async Task<CapturePayPalOrderResult> Handle(CapturePayPalOrderCommand request, CancellationToken cancellationToken)
@@ -384,53 +386,63 @@ public class CapturePayPalOrderCommandHandler(
             payment.GatewayRef = captureResult.CaptureId;
         }
 
-        var courseIds = order.Items.Select(i => i.CourseId).ToList();
         var isRelational = paymentsDb.Database.IsRelational() && paymentsDb.Database.CurrentTransaction is null;
 
         // Atomic commit across DbContexts
         var paymentsDatabase = paymentsDb.Database;
-        if (isRelational)
+        try
         {
-            await using var dbTx = await paymentsDatabase.BeginTransactionAsync(cancellationToken);
-            try
+            if (isRelational)
             {
-                var sharedConnection = paymentsDatabase.GetDbConnection();
-                learningDb.Database.SetDbConnection(sharedConnection);
-                catalogDb.Database.SetDbConnection(sharedConnection);
-                await learningDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
-                await catalogDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
+                await using var dbTx = await paymentsDatabase.BeginTransactionAsync(cancellationToken);
+                try
+                {
+                    var sharedConnection = paymentsDatabase.GetDbConnection();
+                    learningDb.Database.SetDbConnection(sharedConnection);
+                    catalogDb.Database.SetDbConnection(sharedConnection);
+                    await learningDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
+                    await catalogDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
 
+                    await paymentsDb.SaveChangesAsync(cancellationToken);
+
+                    // Grant enrollments via service (handles idempotency + atomic EnrolledStudentsCount increment)
+                    var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
+                    await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: false, cancellationToken);
+                    await learningDb.SaveChangesAsync(cancellationToken);
+
+                    await dbTx.CommitAsync(cancellationToken);
+                }
+                catch
+                {
+                    await dbTx.RollbackAsync(cancellationToken);
+                    throw;
+                }
+            }
+            else
+            {
+                // In-memory / test path
                 await paymentsDb.SaveChangesAsync(cancellationToken);
 
-                // Grant enrollments via service (handles idempotency + count increment)
                 var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
                 await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: false, cancellationToken);
                 await learningDb.SaveChangesAsync(cancellationToken);
-
-                // ExecuteUpdateAsync for enrolled count (runs in same transaction)
-                await catalogDb.Courses
-                    .Where(c => courseIds.Contains(c.Id))
-                    .ExecuteUpdateAsync(
-                        s => s.SetProperty(c => c.EnrolledStudentsCount, c => c.EnrolledStudentsCount + 1),
-                        cancellationToken);
-
-                await dbTx.CommitAsync(cancellationToken);
-            }
-            catch
-            {
-                await dbTx.RollbackAsync(cancellationToken);
-                throw;
+                await catalogDb.SaveChangesAsync(cancellationToken);
             }
         }
-        else
+        catch (DbUpdateException ex) when (PaymentConcurrencyHelper.IsGatewayEventIdUniqueViolation(ex))
         {
-            // In-memory / test path
-            await paymentsDb.SaveChangesAsync(cancellationToken);
+            (paymentsDb as DbContext)?.ChangeTracker.Clear();
+            (learningDb as DbContext)?.ChangeTracker.Clear();
+            (catalogDb as DbContext)?.ChangeTracker.Clear();
 
-            var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
-            await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: false, cancellationToken);
-            await learningDb.SaveChangesAsync(cancellationToken);
-            await catalogDb.SaveChangesAsync(cancellationToken);
+            logger?.LogInformation(
+                ex,
+                "Duplicate PayPal webhook event {WebhookEventId} ignored due to unique index race.",
+                request.WebhookEventId);
+
+            return CapturePayPalOrderResult.Success(
+                order.Id, request.PayPalOrderId, payment.GatewayRef ?? string.Empty,
+                "Duplicate webhook event ignored (idempotent).");
         }
 
         return CapturePayPalOrderResult.Success(
