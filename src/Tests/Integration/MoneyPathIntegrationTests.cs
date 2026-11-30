@@ -16,21 +16,19 @@ namespace Tests.Integration;
 /// These tests exercise the relational branches (unique indexes, transactions,
 /// idempotency) that InMemory cannot cover.
 /// Each test class shares one SQL Server container per collection to keep runtime
-/// reasonable; the container is started once and torn down after all tests run.
+/// reasonable; migrations run once in the fixture, and each test uses unique IDs.
 /// </summary>
 [Collection("SqlServer")]
 public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLifetime
 {
-    private static readonly Guid Student1 = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
-    private static readonly Guid Course1  = Guid.Parse("11111111-1111-1111-1111-111111111111");
-    private static readonly Guid Course2  = Guid.Parse("22222222-2222-2222-2222-222222222222");
+    private static readonly Guid DefaultCategoryId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
 
     private ServiceProvider? _sp;
 
-    public async Task InitializeAsync()
+    public Task InitializeAsync()
     {
-        _sp = fixture.BuildServiceProvider(Guid.NewGuid().ToString("N"));
-        await ApplyMigrationsAsync(_sp);
+        _sp = fixture.BuildServiceProvider();
+        return Task.CompletedTask;
     }
 
     public async Task DisposeAsync()
@@ -41,21 +39,22 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
 
     // ─── Helpers ───────────────────────────────────────────────────────────────
 
-    private static async Task ApplyMigrationsAsync(ServiceProvider sp)
-    {
-        using var scope = sp.CreateScope();
-        var paymentsDb = scope.ServiceProvider.GetRequiredService<PaymentsDbContext>();
-        var learningDb = scope.ServiceProvider.GetRequiredService<LearningDbContext>();
-        var catalogDb  = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
-        await paymentsDb.Database.MigrateAsync();
-        await learningDb.Database.MigrateAsync();
-        await catalogDb.Database.MigrateAsync();
-    }
-
     private async Task SeedCatalogCourse(Guid courseId, decimal price, decimal? discountPrice = null)
     {
         using var scope = _sp!.CreateScope();
         var catalogDb = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
+
+        if (!await catalogDb.Categories.AnyAsync(c => c.Id == DefaultCategoryId))
+        {
+            catalogDb.Categories.Add(new Category
+            {
+                Id = DefaultCategoryId,
+                Name = "3D Architecture",
+                Slug = "3d-architecture"
+            });
+            await catalogDb.SaveChangesAsync();
+        }
+
         if (!await catalogDb.Courses.AnyAsync(c => c.Id == courseId))
         {
             catalogDb.Courses.Add(new Course
@@ -67,6 +66,7 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
                 Description = "desc",
                 InstructorId = Guid.NewGuid(),
                 InstructorName = "Instructor",
+                CategoryId = DefaultCategoryId,
                 Price = price,
                 DiscountPrice = discountPrice,
                 Status = CourseStatus.Published
@@ -96,8 +96,11 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
     [Fact]
     public async Task Checkout_PayPalSuccess_WritesOrderAndPaymentAtomically()
     {
-        await SeedCatalogCourse(Course1, 200m);
-        await AddToCart(Student1, Course1);
+        var studentId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
+
+        await SeedCatalogCourse(courseId, 200m);
+        await AddToCart(studentId, courseId);
 
         using var scope = _sp!.CreateScope();
         var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
@@ -106,12 +109,11 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
 
         var result = await new CreatePayPalOrderCommandHandler(
             paymentsDb, learningDb, catalogDb, MakePayPal()).Handle(
-            new CreatePayPalOrderCommand(Student1, "student@test.com"),
+            new CreatePayPalOrderCommand(studentId, "student@test.com"),
             CancellationToken.None);
 
         Assert.True(result.Succeeded, string.Join(", ", result.Errors));
 
-        // Verify via a fresh read to confirm it's actually in the DB
         using var verifyScope = _sp!.CreateScope();
         var vDb = verifyScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
         var order = await vDb.Orders.Include(o => o.Items)
@@ -125,9 +127,8 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
         Assert.NotNull(payment);
         Assert.Equal(PaymentStatus.Pending, payment!.Status);
 
-        // Cart must be cleared
         var cart = await vDb.Carts.Include(c => c.Items)
-            .FirstOrDefaultAsync(c => c.StudentId == Student1);
+            .FirstOrDefaultAsync(c => c.StudentId == studentId);
         Assert.True(cart == null || !cart.Items.Any(), "Cart items must be empty after checkout.");
     }
 
@@ -137,8 +138,11 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
     [Fact]
     public async Task Checkout_PayPalFailure_LeavesNothingBehind()
     {
-        await SeedCatalogCourse(Course2, 300m);
-        await AddToCart(Student1, Course2);
+        var studentId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
+
+        await SeedCatalogCourse(courseId, 300m);
+        await AddToCart(studentId, courseId);
 
         using var scope = _sp!.CreateScope();
         var paymentsDb = scope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
@@ -148,20 +152,18 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
         var failingPayPal = new StubPayPalService(failCreate: true) as IPayPalService;
         var result = await new CreatePayPalOrderCommandHandler(
             paymentsDb, learningDb, catalogDb, failingPayPal).Handle(
-            new CreatePayPalOrderCommand(Student1, "student@test.com"),
+            new CreatePayPalOrderCommand(studentId, "student@test.com"),
             CancellationToken.None);
 
         Assert.False(result.Succeeded);
 
-        // Verify via fresh read
         using var verifyScope = _sp!.CreateScope();
         var vDb = verifyScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
-        var orderCount = await vDb.Orders.CountAsync(o => o.StudentId == Student1);
+        var orderCount = await vDb.Orders.CountAsync(o => o.StudentId == studentId);
         Assert.Equal(0, orderCount);
 
-        // Cart still has item
         var cart = await vDb.Carts.Include(c => c.Items)
-            .FirstOrDefaultAsync(c => c.StudentId == Student1);
+            .FirstOrDefaultAsync(c => c.StudentId == studentId);
         Assert.NotNull(cart);
         Assert.True(cart!.Items.Any(), "Cart items must remain on PayPal failure.");
     }
@@ -173,10 +175,12 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
     [Fact]
     public async Task Capture_CalledTwiceWithSamePayPalOrderId_GrantsEnrollmentOnce()
     {
-        await SeedCatalogCourse(Course1, 150m);
-        await AddToCart(Student1, Course1);
+        var studentId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
 
-        // First: create the PayPal order
+        await SeedCatalogCourse(courseId, 150m);
+        await AddToCart(studentId, courseId);
+
         Guid orderId;
         string payPalOrderId;
         using (var scope = _sp!.CreateScope())
@@ -188,7 +192,7 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
 
             var createResult = await new CreatePayPalOrderCommandHandler(
                 paymentsDb, learningDb, catalogDb, payPal).Handle(
-                new CreatePayPalOrderCommand(Student1, "student@test.com"),
+                new CreatePayPalOrderCommand(studentId, "student@test.com"),
                 CancellationToken.None);
 
             Assert.True(createResult.Succeeded, string.Join(", ", createResult.Errors));
@@ -219,15 +223,13 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
                 paymentsDb, learningDb, catalogDb, MakePayPal(), null).Handle(
                 new CapturePayPalOrderCommand(payPalOrderId, orderId, $"EVT-{orderId}"),
                 CancellationToken.None);
-            // Idempotent: second call should still succeed (already-paid is not an error)
             Assert.True(r2.Succeeded, string.Join(", ", r2.Errors));
         }
 
-        // Verify exactly one enrollment in SQL Server
         using var verifyScope = _sp!.CreateScope();
         var lDb = verifyScope.ServiceProvider.GetRequiredService<ILearningDbContext>();
         var enrollmentCount = await lDb.Enrollments.CountAsync(
-            e => e.StudentId == Student1 && e.CourseId == Course1);
+            e => e.StudentId == studentId && e.CourseId == courseId);
         Assert.Equal(1, enrollmentCount);
 
         var pDb = verifyScope.ServiceProvider.GetRequiredService<IPaymentsDbContext>();
@@ -242,9 +244,11 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
     [Fact]
     public async Task Enrollment_UniqueIndex_PreventsDoubleEnrollment()
     {
-        await SeedCatalogCourse(Course1, 100m);
+        var studentId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
 
-        // Directly call EnrollmentService twice
+        await SeedCatalogCourse(courseId, 100m);
+
         using var scope = _sp!.CreateScope();
         var learningDb = scope.ServiceProvider.GetRequiredService<ILearningDbContext>();
         var catalogDb  = scope.ServiceProvider.GetRequiredService<ICatalogDbContext>();
@@ -252,7 +256,7 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
 
         var order = new Order
         {
-            StudentId = Student1,
+            StudentId = studentId,
             StudentEmail = "student@test.com",
             Status = OrderStatus.Paid,
             PaidAt = DateTime.UtcNow,
@@ -262,9 +266,9 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
             {
                 new OrderItem
                 {
-                    CourseId = Course1,
+                    CourseId = courseId,
                     CourseTitle = "SQL Test Course",
-                    CourseSlug = $"sql-test-{Course1:N}",
+                    CourseSlug = $"sql-test-{courseId:N}",
                     InstructorName = "Instructor",
                     UnitPrice = 100m
                 }
@@ -278,12 +282,14 @@ public class PayPalCheckoutIntegrationTests(SqlServerFixture fixture) : IAsyncLi
 
         // First grant
         await svc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: false, CancellationToken.None);
+        await learningDb.SaveChangesAsync();
 
         // Second grant (simulates duplicate webhook)
         await svc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: false, CancellationToken.None);
+        await learningDb.SaveChangesAsync();
 
         var count = await learningDb.Enrollments.CountAsync(
-            e => e.StudentId == Student1 && e.CourseId == Course1);
+            e => e.StudentId == studentId && e.CourseId == courseId);
         Assert.Equal(1, count);
     }
 }
@@ -295,9 +301,7 @@ public class SqlServerCollection : ICollectionFixture<SqlServerFixture> { }
 
 /// <summary>
 /// One MsSqlContainer per test-run (shared across the collection).
-/// Uses SA password from environment if available, otherwise a default test password.
-/// In CI the GitHub Actions ubuntu runner has Docker available.
-/// Locally, Docker Desktop must be running.
+/// Applies EF migrations once during fixture initialization.
 /// </summary>
 public sealed class SqlServerFixture : IAsyncLifetime
 {
@@ -311,6 +315,12 @@ public sealed class SqlServerFixture : IAsyncLifetime
             .Build();
         await _container.StartAsync();
         _connectionString = _container.GetConnectionString();
+
+        using var sp = BuildServiceProvider();
+        using var scope = sp.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<PaymentsDbContext>().Database.MigrateAsync();
+        await scope.ServiceProvider.GetRequiredService<LearningDbContext>().Database.MigrateAsync();
+        await scope.ServiceProvider.GetRequiredService<CatalogDbContext>().Database.MigrateAsync();
     }
 
     public async Task DisposeAsync()
@@ -320,23 +330,18 @@ public sealed class SqlServerFixture : IAsyncLifetime
     }
 
     /// <summary>Builds a ServiceProvider connected to the shared SQL Server container.</summary>
-    public ServiceProvider BuildServiceProvider(string schemaPrefix)
+    public ServiceProvider BuildServiceProvider()
     {
-        // Each test database is isolated by schema prefix encoded in the conn string.
-        // For simplicity we use the same DB but rely on test-level isolation via
-        // unique StudentId/CourseId guids. EF migrations are applied once per InitializeAsync.
-        var connStr = _connectionString;
-
         var services = new ServiceCollection();
         services.AddLogging(b => b.AddConsole().SetMinimumLevel(LogLevel.Warning));
 
-        services.AddDbContext<PaymentsDbContext>(o => o.UseSqlServer(connStr,
+        services.AddDbContext<PaymentsDbContext>(o => o.UseSqlServer(_connectionString,
             b => b.MigrationsAssembly(typeof(PaymentsDbContext).Assembly.FullName)));
-        services.AddDbContext<LearningDbContext>(o => o.UseSqlServer(connStr,
+        services.AddDbContext<LearningDbContext>(o => o.UseSqlServer(_connectionString,
             b => b.MigrationsAssembly(typeof(LearningDbContext).Assembly.FullName)));
-        services.AddDbContext<CatalogDbContext>(o => o.UseSqlServer(connStr,
+        services.AddDbContext<CatalogDbContext>(o => o.UseSqlServer(_connectionString,
             b => b.MigrationsAssembly(typeof(CatalogDbContext).Assembly.FullName)));
-        services.AddDbContext<IdentityDbContext>(o => o.UseSqlServer(connStr,
+        services.AddDbContext<IdentityDbContext>(o => o.UseSqlServer(_connectionString,
             b => b.MigrationsAssembly(typeof(IdentityDbContext).Assembly.FullName)));
 
         services.AddScoped<IPaymentsDbContext>(p => p.GetRequiredService<PaymentsDbContext>());
