@@ -1,5 +1,5 @@
 ﻿using Application.Common.Interfaces;
-using Domain.Learning;
+using Application.Payments.Services;
 using Domain.Payments;
 using FluentValidation;
 using MediatR;
@@ -33,7 +33,8 @@ public class ProcessWebhookCommandHandler(
     IPaymentsDbContext paymentsDb,
     ILearningDbContext learningDb,
     ICatalogDbContext catalogDb,
-    IPaymentGateway paymentGateway)
+    IPaymentGateway paymentGateway,
+    IEnrollmentService? enrollmentService = null)
     : IRequestHandler<ProcessWebhookCommand, WebhookProcessResult>
 {
     public async Task<WebhookProcessResult> Handle(ProcessWebhookCommand request, CancellationToken cancellationToken)
@@ -125,44 +126,7 @@ public class ProcessWebhookCommandHandler(
         order.Status = OrderStatus.Paid;
         order.PaidAt = DateTime.UtcNow;
 
-        foreach (var item in order.Items)
-        {
-            var alreadyEnrolled = await learningDb.Enrollments
-                .AnyAsync(e => e.StudentId == order.StudentId && e.CourseId == item.CourseId, cancellationToken);
-
-            if (!alreadyEnrolled)
-            {
-                learningDb.Enrollments.Add(new Enrollment
-                {
-                    StudentId = order.StudentId,
-                    CourseId = item.CourseId,
-                    CourseTitle = item.CourseTitle,
-                    CourseSlug = item.CourseSlug,
-                    OrderId = order.Id,
-                    Source = EnrollmentSource.Purchase,
-                    GrantedAt = DateTime.UtcNow
-                });
-            }
-        }
-
         var courseIds = order.Items.Select(i => i.CourseId).ToList();
-        var courses = await catalogDb.Courses
-            .Where(c => courseIds.Contains(c.Id))
-            .ToListAsync(cancellationToken);
-
-        foreach (var course in courses)
-            course.EnrolledStudentsCount++;
-
-        // Clear student cart upon successful payment
-        var cart = await paymentsDb.Carts
-            .Include(c => c.Items)
-            .FirstOrDefaultAsync(c => c.StudentId == order.StudentId, cancellationToken);
-        if (cart != null && cart.Items.Any())
-        {
-            paymentsDb.CartItems.RemoveRange(cart.Items);
-            cart.CouponId = null;
-            cart.UpdatedAt = DateTime.UtcNow;
-        }
 
         // Share one database transaction across all three contexts
         // (same SQL Server database -> enlist every context in one commit).
@@ -181,10 +145,26 @@ public class ProcessWebhookCommandHandler(
                 await catalogDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
 
                 await paymentsDb.SaveChangesAsync(cancellationToken);
+
+                // Grant enrollments via service (handles idempotency + count increment)
+                var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
+                await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: true, cancellationToken);
                 await learningDb.SaveChangesAsync(cancellationToken);
-                await catalogDb.SaveChangesAsync(cancellationToken);
+
+                // ExecuteUpdateAsync for enrolled count (runs in same transaction)
+                await catalogDb.Courses
+                    .Where(c => courseIds.Contains(c.Id))
+                    .ExecuteUpdateAsync(
+                        s => s.SetProperty(c => c.EnrolledStudentsCount, c => c.EnrolledStudentsCount + 1),
+                        cancellationToken);
 
                 await dbTx.CommitAsync(cancellationToken);
+            }
+            catch (DbUpdateException ex) when (PaymentConcurrencyHelper.IsGatewayEventIdUniqueViolation(ex))
+            {
+                // Another concurrent webhook already committed the same GatewayEventId — safe to ignore
+                await dbTx.RollbackAsync(cancellationToken);
+                return new WebhookProcessResult(true, "Duplicate webhook event — already processed (idempotent, concurrent).");
             }
             catch
             {
@@ -197,6 +177,9 @@ public class ProcessWebhookCommandHandler(
             // Fallback (in-memory tests / already inside an ambient transaction):
             // keep the original sequential behavior.
             await paymentsDb.SaveChangesAsync(cancellationToken);
+
+            var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
+            await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: true, cancellationToken);
             await learningDb.SaveChangesAsync(cancellationToken);
             await catalogDb.SaveChangesAsync(cancellationToken);
         }

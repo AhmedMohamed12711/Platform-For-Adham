@@ -208,7 +208,32 @@ try
 
     var app = builder.Build();
 
-    await Infrastructure.DependencyInjection.SeedDatabaseAsync(app.Services);
+    if (args.Contains("--migrate", StringComparer.OrdinalIgnoreCase))
+    {
+        await Infrastructure.DependencyInjection.ApplyMigrationsAsync(app.Services);
+        return;
+    }
+
+    var applyMigrationsOnStartup = builder.Configuration.GetValue<bool?>("Database:ApplyMigrationsOnStartup")
+        ?? app.Environment.IsDevelopment();
+    var seedOnStartup = builder.Configuration.GetValue<bool?>("Database:SeedOnStartup")
+        ?? true;
+
+    await Infrastructure.DependencyInjection.SeedDatabaseAsync(
+        app.Services,
+        builder.Configuration,
+        app.Environment,
+        applyMigrations: applyMigrationsOnStartup,
+        seedReferenceData: seedOnStartup);
+
+    if (!app.Environment.IsDevelopment())
+    {
+        var payPalWebhookId = builder.Configuration["PayPalSettings:WebhookId"];
+        if (string.IsNullOrWhiteSpace(payPalWebhookId))
+        {
+            Log.Warning("PayPalSettings:WebhookId is not configured in {Environment}. PayPal webhooks will reject requests until configured.", app.Environment.EnvironmentName);
+        }
+    }
 
     var recurringJobs = app.Services.GetRequiredService<IRecurringJobManager>();
     recurringJobs.AddOrUpdate<CertificateIssuingJob>(

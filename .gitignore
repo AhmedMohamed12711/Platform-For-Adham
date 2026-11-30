@@ -2,7 +2,11 @@
 **/bin/
 **/obj/
 **/logs/
+logs/
+*.log
+src/Api/logs/
 *.user
+*.csproj.user
 *.publishSettings
 *.pubxml.user
 src/Api/Properties/PublishProfiles/

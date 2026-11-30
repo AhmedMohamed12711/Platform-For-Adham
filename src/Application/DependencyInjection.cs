@@ -1,4 +1,6 @@
 using Application.Common.Behaviors;
+using Application.Common.Interfaces;
+using Application.Payments.Services;
 using FluentValidation;
 using MediatR;
 using Microsoft.Extensions.DependencyInjection;
@@ -18,6 +20,8 @@ public static class DependencyInjection
             cfg.RegisterServicesFromAssembly(assembly);
             cfg.AddBehavior(typeof(IPipelineBehavior<,>), typeof(ValidationBehavior<,>));
         });
+
+        services.AddScoped<IEnrollmentService, EnrollmentService>();
 
         return services;
     }

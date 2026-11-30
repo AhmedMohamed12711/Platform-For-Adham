@@ -1,10 +1,11 @@
 using Application.Common.Interfaces;
 using Application.Common.Security;
-using Domain.Learning;
+using Application.Payments.Services;
 using Domain.Payments;
 using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Application.Payments.Commands.Checkout;
 
@@ -37,7 +38,8 @@ public class CheckoutOrderCommandHandler(
     IPaymentsDbContext paymentsDbContext,
     ILearningDbContext learningDbContext,
     ICatalogDbContext catalogDbContext,
-    ICurrentUserService? currentUser = null)
+    ICurrentUserService? currentUser = null,
+    IEnrollmentService? enrollmentService = null)
     : IRequestHandler<CheckoutOrderCommand, CheckoutOrderResult>
 {
     public async Task<CheckoutOrderResult> Handle(CheckoutOrderCommand request, CancellationToken cancellationToken)
@@ -171,12 +173,12 @@ public class CheckoutOrderCommandHandler(
             payment.Status = PaymentStatus.Succeeded;
             payment.ProcessedAt = DateTime.UtcNow;
 
-            await GrantEnrollmentsAsync(order, studentId, cancellationToken);
+            var enrolSvc = enrollmentService ?? new EnrollmentService(learningDbContext, catalogDbContext, paymentsDbContext);
+            await enrolSvc.GrantAsync(order, EnrollmentSource.CouponFree, clearCart: true, cancellationToken);
+            await learningDbContext.SaveChangesAsync(cancellationToken);
+            if (!catalogDbContext.Database.IsRelational())
+                await catalogDbContext.SaveChangesAsync(cancellationToken);
 
-            // Clear cart
-            paymentsDbContext.CartItems.RemoveRange(cart.Items.ToList());
-            cart.CouponId = null;
-            cart.UpdatedAt = DateTime.UtcNow;
             await paymentsDbContext.SaveChangesAsync(cancellationToken);
 
             return CheckoutOrderResult.Success(order.Id, 0, "Order completed! Courses are free with your coupon.");
@@ -196,40 +198,11 @@ public class CheckoutOrderCommandHandler(
     /// <summary>Grants enrollments and updates enrolled count for free orders.</summary>
     internal async Task GrantEnrollmentsAsync(Order order, Guid studentId, CancellationToken cancellationToken)
     {
-        foreach (var item in order.Items)
-        {
-            var alreadyEnrolled = await learningDbContext.Enrollments
-                .AnyAsync(e => e.StudentId == studentId && e.CourseId == item.CourseId, cancellationToken);
-
-            if (!alreadyEnrolled)
-            {
-                learningDbContext.Enrollments.Add(new Enrollment
-                {
-                    StudentId = studentId,
-                    CourseId = item.CourseId,
-                    CourseTitle = item.CourseTitle,
-                    CourseSlug = item.CourseSlug,
-                    OrderId = order.Id,
-                    Source = EnrollmentSource.Purchase,
-                    GrantedAt = DateTime.UtcNow
-                });
-            }
-        }
-
+        var enrolSvc = enrollmentService ?? new EnrollmentService(learningDbContext, catalogDbContext, paymentsDbContext);
+        await enrolSvc.GrantAsync(order, EnrollmentSource.CouponFree, clearCart: false, cancellationToken);
         await learningDbContext.SaveChangesAsync(cancellationToken);
-
-        // Update EnrolledStudentsCount in Catalog
-        var courseIds = order.Items.Select(i => i.CourseId).ToList();
-        var coursesToUpdate = await catalogDbContext.Courses
-            .Where(c => courseIds.Contains(c.Id))
-            .ToListAsync(cancellationToken);
-
-        foreach (var course in coursesToUpdate)
-        {
-            course.EnrolledStudentsCount++;
-        }
-
-        await catalogDbContext.SaveChangesAsync(cancellationToken);
+        if (!catalogDbContext.Database.IsRelational())
+            await catalogDbContext.SaveChangesAsync(cancellationToken);
     }
 
     private async Task<CheckoutOrderResult> TrySaveOrderWithCouponRetryAsync(

@@ -1,5 +1,6 @@
 using Application.Common.Interfaces;
 using Application.Common.Security;
+using Application.Payments.Services;
 using Domain.Learning;
 using Domain.Payments;
 using FluentValidation;
@@ -52,7 +53,8 @@ public class CreatePayPalOrderCommandHandler(
     ILearningDbContext learningDbContext,
     ICatalogDbContext catalogDbContext,
     IPayPalService payPalService,
-    ICurrentUserService? currentUser = null)
+    ICurrentUserService? currentUser = null,
+    IEnrollmentService? enrollmentService = null)
     : IRequestHandler<CreatePayPalOrderCommand, CreatePayPalOrderResult>
 {
     public async Task<CreatePayPalOrderResult> Handle(CreatePayPalOrderCommand request, CancellationToken cancellationToken)
@@ -124,6 +126,7 @@ public class CreatePayPalOrderCommandHandler(
             coupon.UsedCount++;
         }
 
+        // Build Order in memory first (nothing persisted yet)
         var order = new Order
         {
             StudentId = studentId,
@@ -150,19 +153,7 @@ public class CreatePayPalOrderCommandHandler(
             });
         }
 
-        paymentsDbContext.Orders.Add(order);
-
-        // Save order and handle coupon concurrency
-        try
-        {
-            await paymentsDbContext.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            return CreatePayPalOrderResult.Failure("Coupon usage changed during checkout. Please try again.");
-        }
-
-        // If coupon made it completely free, auto-complete
+        // If coupon made it completely free, complete atomically in one commit
         if (totalAfterCoupon <= 0)
         {
             order.Status = OrderStatus.Paid;
@@ -177,55 +168,28 @@ public class CreatePayPalOrderCommandHandler(
                 ProcessedAt = DateTime.UtcNow,
                 IdempotencyKey = $"{order.Id}-Free"
             };
+
+            paymentsDbContext.Orders.Add(order);
             paymentsDbContext.Payments.Add(freePayment);
 
-            foreach (var item in order.Items)
-            {
-                learningDbContext.Enrollments.Add(new Enrollment
-                {
-                    StudentId = studentId,
-                    CourseId = item.CourseId,
-                    CourseTitle = item.CourseTitle,
-                    CourseSlug = item.CourseSlug,
-                    OrderId = order.Id,
-                    Source = EnrollmentSource.CouponFree,
-                    GrantedAt = DateTime.UtcNow
-                });
-            }
+            var enrolSvc = enrollmentService ?? new EnrollmentService(learningDbContext, catalogDbContext, paymentsDbContext);
+            await enrolSvc.GrantAsync(order, EnrollmentSource.CouponFree, clearCart: true, cancellationToken);
+
+            var saved = await TrySaveWithCouponRetryAsync(coupon, subTotal, order, cancellationToken);
+            if (!saved.Succeeded)
+                return saved;
+
             await learningDbContext.SaveChangesAsync(cancellationToken);
-
-            var freeCourseIds = catalogCourses.Keys.ToList();
-            if (catalogDbContext.Database.IsRelational())
-            {
-                await catalogDbContext.Courses
-                    .Where(c => freeCourseIds.Contains(c.Id))
-                    .ExecuteUpdateAsync(
-                        s => s.SetProperty(c => c.EnrolledStudentsCount, c => c.EnrolledStudentsCount + 1),
-                        cancellationToken);
-            }
-            else
-            {
-                var trackedCourses = await catalogDbContext.Courses
-                    .Where(c => freeCourseIds.Contains(c.Id))
-                    .ToListAsync(cancellationToken);
-                foreach (var catCourse in trackedCourses)
-                {
-                    catCourse.EnrolledStudentsCount++;
-                }
+            if (!catalogDbContext.Database.IsRelational())
                 await catalogDbContext.SaveChangesAsync(cancellationToken);
-            }
-
-            paymentsDbContext.CartItems.RemoveRange(cart.Items.ToList());
-            cart.CouponId = null;
-            cart.UpdatedAt = DateTime.UtcNow;
-            await paymentsDbContext.SaveChangesAsync(cancellationToken);
 
             return CreatePayPalOrderResult.Success(
                 order.Id, "FREE", string.Empty, 0, 0,
                 "Order completed for free with applied coupon.");
         }
 
-        // Call PayPal API to create PayPal checkout session
+        // Call PayPal API BEFORE committing Order/Payment/Coupon/Cart to DB
+        // If PayPal fails, zero rows are written and coupon usage is untouched.
         var payPalResult = await payPalService.CreateOrderAsync(
             order.Id,
             totalAfterCoupon,
@@ -249,14 +213,17 @@ public class CreatePayPalOrderCommandHandler(
             IdempotencyKey = $"{order.Id}-{PaymentGateway.PayPal}-{payPalResult.PayPalOrderId}"
         };
 
+        paymentsDbContext.Orders.Add(order);
         paymentsDbContext.Payments.Add(payment);
-
-        // Clear cart items now that order is generated
         paymentsDbContext.CartItems.RemoveRange(cart.Items.ToList());
         cart.CouponId = null;
         cart.UpdatedAt = DateTime.UtcNow;
 
-        await paymentsDbContext.SaveChangesAsync(cancellationToken);
+        var commitResult = await TrySaveWithCouponRetryAsync(coupon, subTotal, order, cancellationToken);
+        if (!commitResult.Succeeded)
+        {
+            return commitResult;
+        }
 
         return CreatePayPalOrderResult.Success(
             order.Id,
@@ -265,6 +232,43 @@ public class CreatePayPalOrderCommandHandler(
             totalAfterCoupon,
             payPalResult.AmountInUsd,
             "PayPal order created successfully. Please redirect the student to the approval URL.");
+    }
+
+    private async Task<CreatePayPalOrderResult> TrySaveWithCouponRetryAsync(
+        Coupon? coupon,
+        decimal subTotal,
+        Order order,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            try
+            {
+                await paymentsDbContext.SaveChangesAsync(cancellationToken);
+                return CreatePayPalOrderResult.Success(order.Id, string.Empty, string.Empty, order.TotalAfterCoupon, 0, "Saved.");
+            }
+            catch (DbUpdateConcurrencyException ex) when (coupon != null && ex.Entries.Any(e => e.Entity is Coupon))
+            {
+                foreach (var entry in ex.Entries.Where(e => e.Entity is Coupon))
+                {
+                    await entry.ReloadAsync(cancellationToken);
+                    var refreshedCoupon = (Coupon)entry.Entity;
+                    var invalidReason = refreshedCoupon.GetInvalidReason(DateTime.UtcNow);
+                    if (invalidReason != null)
+                        return CreatePayPalOrderResult.Failure(invalidReason);
+
+                    refreshedCoupon.UsedCount++;
+                    order.TotalAfterCoupon = refreshedCoupon.ApplyTo(subTotal);
+                    order.CouponDiscountAmount = subTotal - order.TotalAfterCoupon;
+                    order.CouponCode = refreshedCoupon.Code;
+                }
+
+                if (attempt == 3)
+                    return CreatePayPalOrderResult.Failure("Coupon usage changed during checkout. Please try again.");
+            }
+        }
+
+        return CreatePayPalOrderResult.Failure("Could not complete checkout. Please try again.");
     }
 }
 
@@ -298,7 +302,8 @@ public class CapturePayPalOrderCommandHandler(
     IPaymentsDbContext paymentsDb,
     ILearningDbContext learningDb,
     ICatalogDbContext catalogDb,
-    IPayPalService payPalService)
+    IPayPalService payPalService,
+    IEnrollmentService? enrollmentService = null)
     : IRequestHandler<CapturePayPalOrderCommand, CapturePayPalOrderResult>
 {
     public async Task<CapturePayPalOrderResult> Handle(CapturePayPalOrderCommand request, CancellationToken cancellationToken)
@@ -372,42 +377,8 @@ public class CapturePayPalOrderCommandHandler(
             payment.GatewayRef = captureResult.CaptureId;
         }
 
-        // Grant enrollments atomically
-        foreach (var item in order.Items)
-        {
-            var alreadyEnrolled = await learningDb.Enrollments
-                .AnyAsync(e => e.StudentId == order.StudentId && e.CourseId == item.CourseId, cancellationToken);
-
-            if (!alreadyEnrolled)
-            {
-                learningDb.Enrollments.Add(new Enrollment
-                {
-                    StudentId = order.StudentId,
-                    CourseId = item.CourseId,
-                    CourseTitle = item.CourseTitle,
-                    CourseSlug = item.CourseSlug,
-                    OrderId = order.Id,
-                    Source = EnrollmentSource.Purchase,
-                    GrantedAt = DateTime.UtcNow
-                });
-            }
-        }
-
-        // Increment enrolled students count (atomic SQL update on relational DB to prevent lost updates)
         var courseIds = order.Items.Select(i => i.CourseId).ToList();
         var isRelational = paymentsDb.Database.IsRelational() && paymentsDb.Database.CurrentTransaction is null;
-
-        if (!isRelational)
-        {
-            var courses = await catalogDb.Courses
-                .Where(c => courseIds.Contains(c.Id))
-                .ToListAsync(cancellationToken);
-
-            foreach (var course in courses)
-            {
-                course.EnrolledStudentsCount++;
-            }
-        }
 
         // Atomic commit across DbContexts
         var paymentsDatabase = paymentsDb.Database;
@@ -423,7 +394,13 @@ public class CapturePayPalOrderCommandHandler(
                 await catalogDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
 
                 await paymentsDb.SaveChangesAsync(cancellationToken);
+
+                // Grant enrollments via service (handles idempotency + count increment)
+                var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
+                await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: false, cancellationToken);
                 await learningDb.SaveChangesAsync(cancellationToken);
+
+                // ExecuteUpdateAsync for enrolled count (runs in same transaction)
                 await catalogDb.Courses
                     .Where(c => courseIds.Contains(c.Id))
                     .ExecuteUpdateAsync(
@@ -440,7 +417,11 @@ public class CapturePayPalOrderCommandHandler(
         }
         else
         {
+            // In-memory / test path
             await paymentsDb.SaveChangesAsync(cancellationToken);
+
+            var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
+            await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: false, cancellationToken);
             await learningDb.SaveChangesAsync(cancellationToken);
             await catalogDb.SaveChangesAsync(cancellationToken);
         }

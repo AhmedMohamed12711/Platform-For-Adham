@@ -2,8 +2,8 @@ using Application.Common.Interfaces;
 using Application.Common.Security;
 using Application.Payments.DTOs;
 using Application.Payments.Models;
+using Application.Payments.Services;
 using Domain.Identity;
-using Domain.Learning;
 using Domain.Payments;
 using FluentValidation;
 using MediatR;
@@ -123,6 +123,7 @@ public class ApproveManualPaymentCommandHandler(
     IPaymentsDbContext paymentsDb,
     ILearningDbContext learningDb,
     ICatalogDbContext catalogDb,
+    IEnrollmentService? enrollmentService = null,
     IEmailSender? emailSender = null)
     : IRequestHandler<ApproveManualPaymentCommand, ManualPaymentActionResultDto>
 {
@@ -172,49 +173,7 @@ public class ApproveManualPaymentCommandHandler(
         payment.VerifiedAt = DateTime.UtcNow;
         payment.VerifiedBy = request.AdminIdentifier;
 
-        // Grant Enrollments
-        foreach (var item in order.Items)
-        {
-            var alreadyEnrolled = await learningDb.Enrollments
-                .AnyAsync(e => e.StudentId == order.StudentId && e.CourseId == item.CourseId, cancellationToken);
-
-            if (!alreadyEnrolled)
-            {
-                learningDb.Enrollments.Add(new Enrollment
-                {
-                    StudentId = order.StudentId,
-                    CourseId = item.CourseId,
-                    CourseTitle = item.CourseTitle,
-                    CourseSlug = item.CourseSlug,
-                    OrderId = order.Id,
-                    Source = EnrollmentSource.Purchase,
-                    GrantedAt = DateTime.UtcNow
-                });
-            }
-        }
-
-        // Increment enrolled students count
         var courseIds = order.Items.Select(i => i.CourseId).ToList();
-        var courses = await catalogDb.Courses
-            .Where(c => courseIds.Contains(c.Id))
-            .ToListAsync(cancellationToken);
-
-        foreach (var course in courses)
-        {
-            course.EnrolledStudentsCount++;
-        }
-
-        // Clear student cart
-        var cart = await paymentsDb.Carts
-            .Include(c => c.Items)
-            .FirstOrDefaultAsync(c => c.StudentId == order.StudentId, cancellationToken);
-
-        if (cart != null && cart.Items.Any())
-        {
-            paymentsDb.CartItems.RemoveRange(cart.Items);
-            cart.CouponId = null;
-            cart.UpdatedAt = DateTime.UtcNow;
-        }
 
         // Shared transaction commit
         var paymentsDatabase = paymentsDb.Database;
@@ -230,8 +189,18 @@ public class ApproveManualPaymentCommandHandler(
                 await catalogDb.Database.UseTransactionAsync(dbTx.GetDbTransaction(), cancellationToken);
 
                 await paymentsDb.SaveChangesAsync(cancellationToken);
+
+                // Grant enrollments via service (handles idempotency + count increment)
+                var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
+                await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: true, cancellationToken);
                 await learningDb.SaveChangesAsync(cancellationToken);
-                await catalogDb.SaveChangesAsync(cancellationToken);
+
+                // ExecuteUpdateAsync for enrolled count (runs in same transaction)
+                await catalogDb.Courses
+                    .Where(c => courseIds.Contains(c.Id))
+                    .ExecuteUpdateAsync(
+                        s => s.SetProperty(c => c.EnrolledStudentsCount, c => c.EnrolledStudentsCount + 1),
+                        cancellationToken);
 
                 await dbTx.CommitAsync(cancellationToken);
             }
@@ -244,8 +213,13 @@ public class ApproveManualPaymentCommandHandler(
         else
         {
             await paymentsDb.SaveChangesAsync(cancellationToken);
+
+            var enrolSvc = enrollmentService ?? new EnrollmentService(learningDb, catalogDb, paymentsDb);
+            await enrolSvc.GrantAsync(order, EnrollmentSource.Purchase, clearCart: true, cancellationToken);
             await learningDb.SaveChangesAsync(cancellationToken);
             await catalogDb.SaveChangesAsync(cancellationToken);
+            // Save cart changes (GrantAsync may have cleared cart items in paymentsDb)
+            await paymentsDb.SaveChangesAsync(cancellationToken);
         }
 
         await PaymentEmailNotifications.NotifyStudentOfDecisionAsync(

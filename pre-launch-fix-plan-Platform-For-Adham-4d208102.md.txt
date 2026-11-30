@@ -1,0 +1,729 @@
+# Pre-launch fix plan: Platform-For-Adham (.NET backend)
+
+**Repository:** https://github.com/AhmedMohamed12711/Platform-For-Adham
+
+**Reviewed commit:** `0633f45` (branch `main`), "feat: add course scenes, PayPal primary checkout, Serilog & exception handling, caching, DB indexes, auto-migrations, and docs"
+
+**Written for:** Antigravity (coding AI) implementing the changes, then a human reviewer checking the result
+
+**Status of the project:** still in testing, not launched. Nothing here is an emergency. The point of this file is to close the gap between "works on my machine" and "safe to put in front of paying students", in the right order.
+
+---
+
+## 0. How to use this file
+
+1. Read section 1 and section 2 first. Section 2 lists things you must **not** change.
+2. Work in the order in section 4. Items are grouped by priority:
+   - **P0**: must be closed before the site takes real money from real students.
+   - **P1**: fix before or shortly after launch; they are correctness, abuse and operations issues.
+   - **P2**: later. Only worth doing when there is a reason (traffic, multiple servers, videos).
+3. One item = one commit (or one small PR). Do not mix items.
+4. After each item run `dotnet build ThreeDPlatform.sln` and `dotnet test ThreeDPlatform.sln`. Both must pass before you move on.
+5. Do not refactor beyond what the item asks. If an item needs a wider change, stop and report it instead of expanding scope.
+6. If a file path or line number in this document no longer matches (the code moved since `0633f45`), find the current location by symbol name and say so in your report. Do not guess.
+7. Money stays `decimal`. Never `double` or `float`.
+8. No secrets in source control, ever, in any environment.
+
+---
+
+## 1. What this codebase is today (orientation)
+
+| Fact | Value |
+| --- | --- |
+| Solution | `ThreeDPlatform.sln`, code under `src/` (Api, Application, Domain, Infrastructure, Tests) |
+| .NET | 9.0, EF Core 9, MediatR (CQRS), FluentValidation, Hangfire, Serilog, QuestPDF |
+| Architecture | Modular monolith with Clean Architecture: Domain, Application (handlers), Infrastructure (EF Core, payments, storage, jobs), Api |
+| Databases | One SQL Server database, four `DbContext`s: `IdentityDbContext`, `CatalogDbContext`, `PaymentsDbContext`, `LearningDbContext` (`src/Infrastructure/DependencyInjection.cs:41-51`) |
+| Hosting | IIS, `hostingModel="OutOfProcess"` (`src/Api/web.config:8`), MonsterASP, `https://platformofcourses.runasp.net` |
+| Deploy | GitHub Actions `test` then `deploy` job using msdeploy (`.github/workflows/ci-cd.yml`) |
+| Payments | PayPal is the live path (`OrdersController.Checkout` at `src/Api/Controllers/OrdersController.cs:40`, `PayPalController`, `CreatePayPalOrderCommand`, `CapturePayPalOrderCommand`) |
+| Manual InstaPay | Retired at the HTTP layer: `POST /api/orders/{id}/receipt` and `/receipt/upload` return 410 (`OrdersController.cs:63-81`). The handlers, tests and admin approve/reject endpoints still exist. |
+| Course delivery | `.zip` / `.rar` archives, private storage under `App_Data/storage`, single-use download tokens (`UploadsController.UploadScene`, `LearningController.DownloadFile`) |
+| Tests | 13 test files under `src/Tests`, EF Core **InMemory** provider |
+
+**Verdict on architecture: keep it.** A modular monolith with Clean Architecture and CQRS is the right shape for this project and team size. Do not introduce microservices, message brokers, Docker/Kubernetes, or a new framework. Everything below is a fix inside the current design.
+
+---
+
+## 2. Do not change (guardrails)
+
+- Do not change the architecture, project layout, or add new projects.
+- Do not upgrade .NET or any major package version as part of these items.
+- Do not touch these, they are already correct and were verified in review:
+  - Refresh token rotation with reuse detection (`src/Application/Identity/Commands/RefreshToken/RefreshTokenCommand.cs`).
+  - Fail-fast JWT secret validation at startup (`Program.cs:125-130`).
+  - Server-side re-pricing at checkout: cart prices are never trusted (`CheckoutOrderCommand.cs:69-90`, `PayPalCommands.cs:98-104`).
+  - Amount reconciliation in the legacy webhook handler (`ProcessWebhookCommand.cs:109-118`).
+  - CORS never uses `*` with credentials (`Program.cs:171-207`).
+  - `ExceptionHandlingMiddleware` never returns stack traces in Production (`src/Api/Middleware/ExceptionHandlingMiddleware.cs:78-86`).
+  - Course assets and scenes are already stored outside `wwwroot` (`UploadsController.cs:70-153`).
+  - `ExecuteUpdateAsync` for counter increments in the PayPal capture path (`PayPalCommands.cs`, capture handler). This is the correct pattern; reuse it, do not replace it.
+  - Unique indexes that already exist: `Payments.GatewayEventId` filtered unique (`src/Infrastructure/Persistence/PaymentsDbContext.cs:66`), `Enrollments (StudentId, CourseId)` unique (`src/Infrastructure/Persistence/LearningDbContext.cs:31`), `Payments.IdempotencyKey` unique (`PaymentsDbContext.cs:67`).
+
+---
+
+## 3. Work items
+
+### P0-1 Remove build and runtime artifacts from git
+
+**Why:** 13 log files and a user-specific project file are committed. `.gitignore` already lists `**/logs/` and `*.user`, so they were added before the rules existed and are now tracked anyway. The logs contain internal host names, the local SQL Server instance name, Hangfire server names, full exception stack traces and EF Core command text. No plaintext password was found in them, but this is exactly the kind of file that leaks a connection string or a token later.
+
+**Where:**
+- `src/Api/logs/api-20261014_001.log` through `api-20261014_008.log`, `api-20261015.log`, `api-20261015_001.log` through `_004.log` (13 files, tracked).
+- `src/Api/Api.csproj.user` (tracked; contains the developer's local publish profile path).
+
+**Change:**
+1. `git rm --cached` the 13 log files and `src/Api/Api.csproj.user`. Keep them on disk locally, they are ignored from now on.
+2. Confirm `.gitignore` covers them. Add `src/Api/logs/` and `*.csproj.user` explicitly if the existing patterns do not match on Windows.
+3. Add a CI step that fails the build if `git ls-files` contains any `*.log`, `*.user`, `appsettings.Production.json`, `App_Data/**`, or `wwwroot/uploads/**`.
+
+**Acceptance criteria:**
+- `git ls-files | grep -Ei 'logs/|\.log$|\.user$'` returns nothing.
+- A clean clone plus `dotnet build` still works.
+- CI fails if a log file is ever added again.
+
+**Depends on:** nothing.
+
+---
+
+### P0-2 Rotate every credential that has been exposed, then decide on history
+
+**Why:** The repository is public and its history contains a real PayPal `ClientSecret` (committed in an earlier `src/Api/appsettings.json`). The current `appsettings.Development.json` also commits a JWT signing key. Anything that has ever been in this history must be treated as compromised, whether or not it is still in the working tree. Removing a line from the latest commit does not remove it from history.
+
+**Where:**
+- Git history, earlier version of `src/Api/appsettings.json` (`ClientSecret` value).
+- `src/Api/appsettings.Development.json:15` (`JwtSettings:Secret` committed, value starts with `DevOnly_`).
+- `src/Api/appsettings.json:52-58` (`InstaPaySettings` with a real phone number, handle, payment link and account name).
+
+**Change (code side):**
+1. `appsettings.Development.json`: remove the JWT secret and the email password. Load them from user-secrets (`dotnet user-secrets`) or environment variables. Keep the file committed with empty values so the app still starts for other developers, and document the required user-secrets keys in `README.md`.
+2. Move `InstaPaySettings` out of `appsettings.json` into configuration that an admin can change without a redeploy (environment variables now, database or admin screen later). Do not leave the real phone number and payment link in a public repo.
+3. Add a secret scanner to CI (gitleaks or GitHub secret scanning with push protection) over the full history and on every PR.
+
+**Change (owner action, not code):** rotate the PayPal client id and secret in the PayPal dashboard, and any SMTP app password that ever appeared in the history. This document cannot do it; it must be listed as an open action in your report.
+
+**Acceptance criteria:**
+- `git grep -nE '(ClientSecret|Secret|Password)["'\'']?\s*[:=]\s*"[^"]{8,}"'` on the current tree returns only empty values and placeholders.
+- Gitleaks runs in CI and passes on the current tree.
+- `README.md` lists every setting that must come from the environment, with its exact key name.
+- Your report states clearly which credentials were rotated by the owner and which are still pending.
+
+**Depends on:** nothing. Do the rotation early; the rest of the work does not need it.
+
+---
+
+### P0-3 Stop seeding demo accounts with hardcoded passwords in production
+
+**Why:** `SeedDatabaseAsync` runs on every startup in every environment (`Program.cs:211`). It creates `admin@3dplatform.com` / `Admin@123456`, `instructor@3dplatform.com` / `Instructor@123456` and `student@3dplatform.com` / `Student@123456` with `EmailConfirmed = true` and full admin role (`src/Infrastructure/DependencyInjection.cs:239-261`). Those credentials are in a public repository. On a public site that is a working admin login that nobody had to guess.
+
+**Where:** `src/Infrastructure/DependencyInjection.cs:193-262` (`SeedDatabaseAsync`, `EnsureUserAsync`).
+
+**Change:**
+1. Split seeding into two parts: reference data (roles, categories, software tags) and user accounts.
+2. Reference data may keep running on startup, it is idempotent.
+3. User seeding runs only when `Seed:EnableDemoUsers` is `true` (default `false`) **and** the environment is not Production. In Production, create the first admin from configuration: `Seed:AdminEmail` plus `Seed:AdminPassword` read from the environment, and only if no admin exists yet.
+4. If `Seed:AdminEmail` is configured in Production and no admin user exists, create it, log the email (never the password), and require a password change on first login. If it is not configured, log a warning that no admin exists, do not throw.
+5. Delete the three hardcoded passwords from the source. They should exist only in `appsettings.Development.json` if you need them for local work, and even there prefer user-secrets.
+
+**Acceptance criteria:**
+- Starting with `ASPNETCORE_ENVIRONMENT=Production` and no seed config creates no users and logs a warning.
+- Starting with `Seed:AdminEmail`/`Seed:AdminPassword` set creates exactly one admin, idempotently (restart does not duplicate it).
+- `grep -rn "Admin@123456" src` returns nothing.
+- An existing test that depends on seeded users is updated to create its own users.
+
+**Depends on:** nothing.
+
+---
+
+### P0-4 PayPal webhooks are rejected in production because the webhook id is never configured
+
+**Why:** `PayPalPaymentGateway.VerifyWebhookSignatureAsync` fails closed when `PayPalSettings:WebhookId` is empty (`src/Infrastructure/Payments/PayPalPaymentGateway.cs:245-250`). The deploy job writes `appsettings.Production.json` with `ClientId`, `ClientSecret`, `Mode`, `Currency`, `EgpToUsdRate`, `ReturnUrl`, `CancelUrl` and **no `WebhookId`** (`.github/workflows/ci-cd.yml:129-137`). Result in production: every PayPal webhook is answered with 400, so the only way an order becomes paid is the student's browser returning to `/api/payments/paypal/capture`. A student who pays and closes the tab, or whose redirect fails, has paid and received nothing, with no automatic recovery.
+
+**Where:** `.github/workflows/ci-cd.yml:129-137` (production settings), `.github/workflows/ci-cd.yml:54-68` (env block), `PayPalPaymentGateway.cs:240-250`, `src/Api/Controllers/WebhookController.cs:13-64`.
+
+**Change:**
+1. Add `PAYPAL_WEBHOOK_ID` to the workflow env block and to the generated `PayPalSettings`. Treat it as required in Production: fail the deploy if it is missing, the same way the job already fails on a missing `JWT_SECRET`.
+2. Register the webhook URL in the PayPal dashboard as `https://platformofcourses.runasp.net/api/payments/webhook/paypal`, subscribed to `CHECKOUT.ORDER.APPROVED` and `PAYMENT.CAPTURE.COMPLETED`, and put the resulting id in the GitHub secret.
+3. Add a reconciliation job (see P1-6) that finds orders `Pending` with a PayPal payment older than 15 minutes and asks PayPal for the order status, then completes the order if PayPal says it is captured. This is the safety net for any webhook that is missed, duplicated, or arrives during a deploy.
+4. Log a startup warning when `PayPalSettings:WebhookId` is empty in a non-Development environment, so this cannot silently regress.
+
+**Acceptance criteria:**
+- Deploy fails with a clear message when `PAYPAL_WEBHOOK_ID` is not set.
+- A signed test webhook to `/api/payments/webhook/paypal` returns 200 and marks the order paid exactly once.
+- A webhook with a bad signature returns 400 and changes nothing.
+- The reconciliation job exists, runs on a schedule, is idempotent, and is covered by a test that starts from "paid at PayPal, Pending in our database".
+
+**Depends on:** P0-7 and P0-9 for the consistency guarantees it relies on.
+
+---
+
+### P0-5 Course archive uploads will fail in production above 30 MB
+
+**Why:** The product delivers courses as `.zip` / `.rar` archives. The app allows 200 MB for assets (`UploadsController.cs:73`) and 500 MB for scenes (`UploadsController.cs:120`), and checks the size in code. But the app runs on IIS (`web.config:8`, OutOfProcess), and `src/Api/web.config` has no `requestFiltering` section, so IIS's default `maxAllowedContentLength` of 30 MB rejects the request before it reaches the application. The student or instructor sees a 404.13 from IIS, not the friendly error the code writes.
+
+**Where:** `src/Api/web.config` (missing `system.webServer/security/requestFiltering`), `UploadsController.cs:70-153`, `.github/workflows/ci-cd.yml` (deploy writes `appsettings.Production.json` but never touches `web.config` beyond the JWT placeholder).
+
+**Change:**
+1. Add to `web.config`:
+   ```xml
+   <security>
+     <requestFiltering>
+       <requestLimits maxAllowedContentLength="524288000" />
+     </requestFiltering>
+   </security>
+   ```
+   (500 MB, matching the largest endpoint. Per-endpoint smaller limits stay in the attributes.)
+2. Keep `[RequestSizeLimit]` on each action, and add `[DisableRequestSizeLimit]` only if you have a reason. Do not raise limits without a matching business reason.
+3. Confirm the streaming path: `UploadsController` currently copies with `CopyToAsync` into a `FileStream`, which is fine for 500 MB, but make sure nothing buffers the whole body in memory first (no `ReadFormAsync` on the full body for these endpoints, no `byte[]` conversion).
+4. Add a note to `README.md` and `docs/` with the exact IIS setting name and the value, so a future hosting change does not silently reintroduce the 30 MB wall.
+
+**Acceptance criteria:**
+- A 150 MB `.zip` upload to `POST /api/uploads/scene` succeeds against the real IIS host (or a local IIS/OutOfProcess setup) and returns 200 with a `storageKey`.
+- A 501 MB upload is rejected with the app's own 413-style message, not an IIS 404.13.
+- The downloaded file is byte-identical to the uploaded file (`sha256` comparison).
+- Documented in `README.md`.
+
+**Depends on:** nothing. This is the single most likely thing to break the first real course upload.
+
+---
+
+### P0-6 Migrations and seeding run inside the web app on every startup
+
+**Why:** `Program.cs:211` calls `SeedDatabaseAsync`, which calls `ApplyMigrationsAsync` (`DependencyInjection.cs:147-191`) before the app starts serving. With more than one app instance (or a deploy that overlaps the old and new process, which msdeploy with `AppOffline` can do), two processes race on `MigrateAsync` and on the seed inserts. On shared hosting this also makes startup slow and turns a bad migration into a site that never starts.
+
+**Where:** `Program.cs:211`, `DependencyInjection.cs:147-191`, `.github/workflows/ci-cd.yml` (deploy job).
+
+**Change:**
+1. Add a separate, explicit migration step: a `dotnet ef migrations script --idempotent` run in the deploy pipeline against the production database **before** the app is published, or a dedicated console entry point (`dotnet run --migrate`) invoked from the pipeline. Either is fine; pick one and document it.
+2. In `Program.cs`, replace the unconditional `SeedDatabaseAsync` with: migrate only when `Database:ApplyMigrationsOnStartup` is `true` (default `true` in Development, `false` in Production), and seed reference data only when `Database:SeedOnStartup` is `true`.
+3. Take a database backup (or a `COPY_ONLY` backup / export) in the deploy job before running migrations, and fail the deploy if the backup fails.
+4. If a migration fails, the deploy fails and the site keeps running the previous build. Do not leave the half-migrated app serving traffic.
+
+**Acceptance criteria:**
+- Deploying with two app instances started at the same time applies migrations once and starts cleanly.
+- Production startup with migrations disabled serves traffic and does not attempt DDL.
+- A deliberately broken migration fails the pipeline and does not replace the running site.
+- `README.md` documents the migration command used by the pipeline.
+
+**Depends on:** P0-3 (the seeding split).
+
+---
+
+### P0-7 Checkout creates money state before the payment exists
+
+**Why:** Three separate problems in the same flow, all of which produce a wrong order state:
+1. `CreatePayPalOrderCommand` saves the order (`PayPalCommands.cs:153-163`) and increments `Coupon.UsedCount` (`PayPalCommands.cs:124`) **before** calling PayPal (`PayPalCommands.cs:233-241`). If the PayPal call fails, the method returns a failure and leaves a `Pending` order with no payment row, plus a consumed coupon slot. The student retries, and now there are two orders and two coupon uses.
+2. `CheckoutOrderCommand` (the retired InstaPay path) still does three separate `SaveChanges` calls: order (`CheckoutOrderCommand.cs:144-148`), payment (`:163-164`), cart clear (`:186-189`). A crash between them leaves an order with no payment. The free-order path repeats the same pattern (`:167-183`).
+3. Coupon usage is consumed at order creation, not at payment. Abandoned checkouts hold coupon slots until `OrderExpiryJob` releases them 30 minutes later (`OrderExpiryJob.cs:47-67`), and if the job misses an order the slot is lost.
+
+**Where:** `src/Application/Payments/Commands/PayPal/PayPalCommands.cs` (create-order handler), `src/Application/Payments/Commands/Checkout/CheckoutOrderCommand.cs:116-233`, `src/Infrastructure/BackgroundJobs/OrderExpiryJob.cs`.
+
+**Change:**
+1. In the PayPal create-order handler, wrap the local work in one transaction: insert order, insert payment, clear cart, increment the coupon, all in one `SaveChanges` (they are all in `PaymentsDbContext`, so this is a single context and needs no shared-connection trick).
+2. Call PayPal **before** committing, or call PayPal after commit but delete the order and release the coupon if PayPal fails. Prefer: validate everything, create the order object in memory, call PayPal, then insert order + payment + coupon increment + cart clear in one commit. If PayPal fails, nothing is written.
+3. Make the coupon increment conditional and concurrency-safe: reload the coupon inside the transaction, re-validate `GetInvalidReason`, and rely on the existing `RowVersion` (`PaymentsDbContext.cs:79`) for optimistic concurrency. Keep the retry loop that already exists in `CheckoutOrderCommand.TrySaveOrderWithCouponRetryAsync`, but apply it to the single-commit version.
+4. Delete `CheckoutOrderCommand` if the manual InstaPay path is being removed (P1-7). If it stays, apply the same single-commit rule to it and to its free-order branch.
+5. Add a test: PayPal API throws, then assert `Orders` count, `Payments` count and `Coupon.UsedCount` are unchanged.
+
+**Acceptance criteria:**
+- A failed PayPal create-order leaves zero rows behind and the coupon count unchanged.
+- A successful create-order writes order and payment in one commit (no window where the order exists without its payment).
+- Two concurrent checkouts with the same coupon do not oversell the coupon limit.
+- Tests cover: PayPal failure, coupon concurrency, cart cleared exactly once.
+
+**Depends on:** P0-2 (nothing secret-related), P1-7 (decision on the manual path).
+
+---
+
+### P0-8 `EnrolledStudentsCount` loses updates under concurrency
+
+**Why:** Two places increment the counter by loading the entity and doing `++` in memory (`CheckoutOrderCommand.cs:221-232` and `ManualPaymentCommands.cs:196-205`), which is a read-modify-write race: two enrollments at the same time can both read 41 and both write 42. The PayPal capture path already does it correctly with `ExecuteUpdateAsync`. The number is shown on course cards and used for the "popular" sort (`GetPublishedCoursesQuery.cs:68`), so drift is visible to students.
+
+**Where:** `src/Application/Payments/Commands/Checkout/CheckoutOrderCommand.cs:221-232`, `src/Application/Payments/Commands/ManualPayment/ManualPaymentCommands.cs:196-205`. Correct pattern already in the PayPal capture handler.
+
+**Change:**
+1. Replace both `++` loops with a single set-based update:
+   ```csharp
+   await catalogDbContext.Courses
+       .Where(c => courseIds.Contains(c.Id))
+       .ExecuteUpdateAsync(s => s.SetProperty(c => c.EnrolledStudentsCount, c => c.EnrolledStudentsCount + 1), ct);
+   ```
+2. If `CheckoutOrderCommand` is deleted as part of P1-7, this reduces to the manual-payment handler only.
+3. Add a guard test: increment twice from two contexts and assert the final value is exactly +2.
+
+**Acceptance criteria:**
+- No `EnrolledStudentsCount++` remains anywhere in `src`.
+- A concurrency test with two simultaneous enrollments for the same course ends at exactly +2.
+- The counter stays consistent after a re-run of the reconciliation job.
+
+**Depends on:** P1-7 for scope.
+
+---
+
+### P0-9 Webhook idempotency breaks under concurrency
+
+**Why:** The unique index on `Payments.GatewayEventId` exists (`PaymentsDbContext.cs:66`), which is good. But the handler does check-then-insert (`ProcessWebhookCommand.cs:50-61` check, `:79-82` set, commit later). Two simultaneous deliveries of the same event both pass the check, both set the same `GatewayEventId`, and the second `SaveChanges` throws `DbUpdateException` on the unique index. `ExceptionHandlingMiddleware` turns that into a 409 (`ExceptionHandlingMiddleware.cs:163-168`), PayPal sees a failure, retries, and the retry is then correctly deduplicated. The end state is right, but the API answers with an error for a normal, expected race, and the same pattern exists in `CapturePayPalOrderCommandHandler` (check at the top, set later).
+
+**Where:** `src/Application/Payments/Commands/Webhook/ProcessWebhookCommand.cs:50-82`, `src/Application/Payments/Commands/PayPal/PayPalCommands.cs` (capture handler dedup), `PaymentsDbContext.cs:66`.
+
+**Change:**
+1. Keep the pre-check as a fast path.
+2. Wrap the commit in `try/catch (DbUpdateException)` and inspect for a unique-index violation on `GatewayEventId`. On that specific violation, return success ("already processed") instead of rethrowing. Do not swallow other `DbUpdateException`s.
+3. Add the same handling to the capture handler.
+4. Do not add a second idempotency mechanism. One unique index plus the catch is the fix.
+
+**Acceptance criteria:**
+- Firing the same webhook twice concurrently produces exactly one enrollment, one payment status change, and two 200 responses.
+- A different `DbUpdateException` (for example a foreign key violation) still surfaces as an error.
+- Test asserts the HTTP status, not just the database state.
+
+**Depends on:** nothing.
+
+---
+
+### P1-1 Rate limiting is one global bucket, and most write endpoints have none
+
+**Why:** `AddFixedWindowLimiter` registers a single shared limiter per policy (`Program.cs:153-169`). It is not partitioned by IP or user, so `AuthLimiter`'s 10 requests per minute is 10 for the whole site: one attacker can lock every user out of login with 10 requests. Meanwhile checkout, cart, coupon apply, uploads and the PayPal create-order endpoint have no limiter at all (`AuthController.cs` is the only file with `EnableRateLimiting`).
+
+**Where:** `Program.cs:153-169`, `src/Api/Controllers/AuthController.cs:31,47,63,95,111`, `CartController.cs`, `OrdersController.cs:40`, `PayPalController.cs:22`, `UploadsController.cs`.
+
+**Change:**
+1. Replace the fixed-window policies with partitioned limiters keyed by client IP (falling back to user id when authenticated):
+   ```csharp
+   options.AddPolicy("AuthLimiter", httpContext =>
+       RateLimitPartition.GetFixedWindowLimiter(
+           partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+           factory: _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+   ```
+2. Add policies: `CheckoutLimiter` (for example 10/min per user), `UploadLimiter` (5/min per user), `CartLimiter` (30/min per user), `WebhookLimiter` (high limit per IP, it is already signature-checked).
+3. Apply them with `[EnableRateLimiting(...)]` on the specific actions.
+4. Behind IIS, make sure the real client IP is available: either enable `ForwardedHeaders` with `X-Forwarded-For` from the known proxy, or the limiter will see the proxy address and put everyone in one bucket again. If you enable forwarded headers, restrict `KnownProxies` to the host's proxy.
+5. Return 429 with `Retry-After`.
+
+**Acceptance criteria:**
+- Two different IPs each get their own 10 login attempts per minute.
+- The 11th login attempt from one IP returns 429 with `Retry-After`; other IPs are unaffected.
+- Checkout and upload endpoints return 429 when hammered.
+- A test asserts the partition key is the client IP (unit test on the policy is enough).
+
+**Depends on:** nothing. Do not open registration to the public before this is in.
+
+---
+
+### P1-2 Swagger and the Hangfire dashboard are exposed in production
+
+**Why:** `app.UseSwagger()` and `app.UseSwaggerUI()` are unconditional (`Program.cs:262-268`), so `/swagger` is public on the live host and publishes the full API surface, including admin routes. The Hangfire dashboard at `/hangfire` is protected by `AdminOnlyHangfireAuthorizationFilter` (`Program.cs:279-282`), which is fine, but it should still not be reachable in production unless the owner needs it.
+
+**Where:** `Program.cs:262-268`, `Program.cs:279-282`.
+
+**Change:**
+1. Wrap both Swagger calls in `if (app.Environment.IsDevelopment())`.
+2. Keep the Hangfire dashboard only when `Hangfire:DashboardEnabled` is `true`; default `false` in Production, `true` in Development.
+3. Keep `AdminOnlyHangfireAuthorizationFilter` as is.
+
+**Acceptance criteria:**
+- `/swagger` returns 404 with `ASPNETCORE_ENVIRONMENT=Production`.
+- `/swagger` still works in Development.
+- `/hangfire` returns 404 in Production unless the config flag is on.
+- `README.md` notes where to turn the dashboard on temporarily if needed.
+
+**Depends on:** nothing.
+
+---
+
+### P1-3 Transport and header hardening
+
+**Why:** Three gaps: no HSTS, no CSP, and `appsettings.json:12` allows `http://platformofcourses.runasp.net` as a CORS origin with credentials, which lets a network attacker downgrade a request. `AllowedHosts` is `*` (`appsettings.json:8`), so the app answers any Host header.
+
+**Where:** `Program.cs:227-235` (existing security headers), `Program.cs:171-207` (CORS), `appsettings.json:8-14`.
+
+**Change:**
+1. Add `app.UseHsts()` in non-Development, with `MaxAge` of at least 180 days. Confirm the site is served over HTTPS for every path first, or HSTS will lock out the HTTP origin.
+2. Remove the `http://` origin from `Cors:AllowedOrigins` in `appsettings.json` and in the CI-generated production settings (`ci-cd.yml:113-120`). Keep HTTPS only. Add a startup check that rejects any non-HTTPS origin when not in Development.
+3. Add a Content-Security-Policy header. This is an API, so a restrictive default is right: `default-src 'none'; frame-ancestors 'none'; base-uri 'none'`. If Swagger needs to render in Development, apply the stricter policy only outside Development.
+4. Set `AllowedHosts` to the real host names from configuration, not `*`.
+5. Add `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Resource-Policy: same-site` if the frontend is on the same site.
+
+**Acceptance criteria:**
+- `curl -I https://<host>/health` shows `Strict-Transport-Security` in Production.
+- A preflight from `http://platformofcourses.runasp.net` is rejected; the HTTPS origin is allowed.
+- A request with `Host: evil.example` is rejected in Production.
+- Response headers include the CSP on non-Development environments.
+
+**Depends on:** nothing.
+
+---
+
+### P1-4 Upload validation and abuse limits for images and archives
+
+**Why:** Two separate problems, and the archive one matters most now that courses ship as `.zip`/`.rar`.
+1. `POST /api/uploads/image` requires only `[Authorize]` (`UploadsController.cs:35-37`), so any logged-in student can write 5 MB images into the public `wwwroot/uploads/images` folder repeatedly, with only an extension check (`:45-47`). No role check, no content check, no rate limit, no cleanup.
+2. `POST /api/uploads/scene` and `/asset` accept `.zip`/`.rar` based on the extension only (`:82-84`, `:129-131`). A renamed file passes. Nothing inspects the archive, so a zip bomb, a nested archive, or an archive with `../` entries is accepted, and nothing scans for malware. Students download these files and extract them on their own machines. The 500 MB ceiling also means one account can fill the disk.
+
+**Where:** `src/Api/Controllers/UploadsController.cs` (whole file), `src/Infrastructure/Storage/StorageServices.cs` (`LocalDiskFileStorage`).
+
+**Change:**
+1. Image upload: restrict to `Instructor,Admin` roles (course thumbnails and blog images are staff content; if students need avatars, add a separate `avatar` action with the same validation). Validate magic bytes for JPEG/PNG/WEBP/GIF, reject anything that does not match its extension, and re-encode the image to strip EXIF and embedded payloads before storing. Cap at 5 MB, one file per request.
+2. Archive upload: validate the archive signature (`PK\x03\x04` for zip, `Rar!\x1a\x07` for rar) before writing. Reject if the extension and the signature disagree.
+3. Zip-bomb guard: open the archive and check the number of entries and the total uncompressed size before accepting. Reject above a configured limit (start with 20,000 entries and 5x the compressed size, or an absolute cap such as 2 GB uncompressed). For `.rar`, if a managed reader is not available, run an external `unrar l` style check or reject `.rar` until you have one. Say clearly in your report which path you took.
+4. Path traversal guard: reject entries containing `..`, absolute paths, or backslashes.
+5. Malware scanning hook: add an `IFileScanner` interface with a no-op implementation, and call it after the file is written and before the storage key is returned. Do not integrate a specific vendor. The point is that the hook exists where the scan belongs.
+6. Per-user storage quota: track bytes uploaded per user per day in the database, and reject above a configured limit (for example 2 GB/day for instructors, 0 for students).
+7. Serve uploads with `Content-Disposition: attachment` for archives, and `X-Content-Type-Options: nosniff` (already global).
+8. Keep archives out of `wwwroot` (already true). Keep them behind the download-token flow (already true).
+
+**Acceptance criteria:**
+- A `.png` that is really a `.zip` is rejected with 400 on both image and archive endpoints.
+- A 10,000-entry zip bomb is rejected before the file is stored, with a clear message.
+- A zip containing `../../appsettings.json` is rejected.
+- A student account gets 403 on the image endpoint.
+- An instructor hitting the upload endpoint 6 times in a minute gets 429 (with P1-1 in place).
+- An archive download still requires a valid token and still streams the exact bytes.
+
+**Depends on:** P0-5 (size limits aligned), P1-1 (rate limiting).
+
+---
+
+### P1-5 The certificate job skips enrollments because of `Skip`/`Take` over a shrinking set
+
+**Why:** `CertificateIssuingJob` pages with `Skip(skip).Take(200)` while filtering out enrollments that already have a certificate (`src/Infrastructure/BackgroundJobs/CertificateIssuingJob.cs:22-40`, with the counter at `:74-77`). After the first batch is processed, those rows disappear from the filtered set, so the next `Skip(200)` steps over 200 enrollments that were never processed. Some enrollments may never get a certificate.
+
+**Where:** `src/Infrastructure/BackgroundJobs/CertificateIssuingJob.cs:22-40` (`Skip`/`Take`), `:74-77` (the skip counter).
+
+**Change:**
+1. Replace offset paging with keyset paging: `Where(e => e.GrantedAt > lastGrantedAt || (e.GrantedAt == lastGrantedAt && e.Id.CompareTo(lastId) > 0))`, ordered by `(GrantedAt, Id)`, and carry `lastGrantedAt`/`lastId` between batches. Never change the offset.
+2. Alternatively, query eligible IDs first into a list and process that list in chunks. Either is acceptable; keyset is preferred for large tables.
+3. Keep the per-enrollment try/catch and the logging.
+
+**Acceptance criteria:**
+- A test with 450 eligible enrollments (more than two batches) issues 450 certificates.
+- A test with one failing enrollment in the middle still processes the rest.
+- Re-running the job issues no duplicates.
+
+**Depends on:** nothing.
+
+---
+
+### P1-6 Order lifecycle: expiry, orphans, and a reconciliation job
+
+**Why:** Four lifecycle gaps:
+1. `OrderExpiryJob` cancels `Pending` orders older than 30 minutes (`OrderExpiryJob.cs:19-23`). Thirty minutes is tight for a PayPal redirect, card entry and 3DS, especially on mobile.
+2. Orders in `PendingVerification` never expire (the job only looks at `Pending`), so with the manual flow retired any order that reaches that state is stuck forever.
+3. A cancelled or failed order can be flipped back to `PendingVerification` by the still-registered `SubmitPaymentReceiptCommand` (it only checks `Paid`, `ManualPaymentCommands.cs:66-71`), even though the HTTP endpoint returns 410. Admin approve/reject endpoints are still live (`OrdersController.cs:162-185`).
+4. There is no job that looks for "paid at the gateway, not paid here", which is the failure mode P0-4 creates.
+
+**Where:** `src/Infrastructure/BackgroundJobs/OrderExpiryJob.cs`, `src/Application/Payments/Commands/ManualPayment/ManualPaymentCommands.cs`, `src/Api/Controllers/OrdersController.cs:133-185`.
+
+**Change:**
+1. Make the cutoff configurable (`Orders:PendingExpiryMinutes`), default 120 in Production. Do not hardcode 30.
+2. Give `PendingVerification` its own expiry window (default 72 hours) that cancels the order and notifies the student.
+3. Block status regressions: in any handler that sets a status, reject transitions out of `Cancelled`/`Failed` unless an admin explicitly reopens the order, and log who did it.
+4. Add `OrderReconciliationJob` (Hangfire, every 15 minutes): find `Pending` orders with a PayPal payment older than 15 minutes, ask PayPal for the order status, and if PayPal says `COMPLETED`, run the same capture path used by the webhook. Log every reconciled order with its id. This job is idempotent and reuses `CapturePayPalOrderCommand`.
+5. Keep the coupon release logic in the expiry job (it is correct), and extend it to the new `PendingVerification` expiry.
+
+**Acceptance criteria:**
+- A `Pending` order older than the configured window is cancelled and its coupon released.
+- A `PendingVerification` order older than its window is cancelled and the student is notified.
+- A `Cancelled` order cannot be moved to `PendingVerification` by the receipt handler.
+- The reconciliation job marks a PayPal-paid order as paid within one cycle, and does nothing when PayPal says the order is not captured.
+- Tests cover all four.
+
+**Depends on:** P0-4, P0-7, P0-9.
+
+---
+
+### P1-7 Decide and clean up the retired manual payment path
+
+**Why:** The API returns 410 for receipt submission, but the whole machine is still wired: `SubmitPaymentReceiptCommand`, `ApproveManualPaymentCommand`, `RejectManualPaymentCommand`, admin endpoints `approve-payment` / `reject-payment` / `receipt-file`, `CheckoutOrderCommand` (InstaPay checkout), `ProcessWebhookCommand`, `MockPaymentGateway`, `RejectAllPaymentGateway`, `IPaymentGateway`, plus tests that exercise all of it. Dead money code is the most dangerous kind: it is reachable through admin endpoints, it is not covered by any live flow, and it will drift. It also confuses the next developer about which payment path is real.
+
+**Where:** `src/Application/Payments/Commands/ManualPayment/ManualPaymentCommands.cs`, `src/Application/Payments/Commands/Checkout/CheckoutOrderCommand.cs`, `src/Application/Payments/Commands/Webhook/ProcessWebhookCommand.cs`, `src/Infrastructure/Payments/MockPaymentGateway.cs`, `src/Infrastructure/Payments/RejectAllPaymentGateway.cs`, `src/Api/Controllers/OrdersController.cs:63-81,120-185`, `src/Api/Controllers/WebhookController.cs:66-79`, `src/Tests/ManualPaymentTests.cs`, `src/Tests/PaymentsTests.cs`.
+
+**Change:** Pick one of these and state which in your report:
+- **Option A (recommended, if InstaPay manual transfer is gone for good):** delete the manual payment commands, the InstaPay checkout command, the legacy webhook command, the mock and reject-all gateways, the admin approve/reject/receipt endpoints, the InstaPay settings model, and the tests that only cover them. Keep `PaymentGateway` enum values for historical rows, but stop writing new ones.
+- **Option B (if manual InstaPay is coming back after launch):** keep the code, put it behind `Payments:EnableManualInstaPay` (default `false`), return 404 not 410 when disabled, and keep the admin endpoints behind the same flag. Add a test that the flag off means no route and no state change.
+
+Either way: remove the 410 stubs once the decision is made, and make sure `PaymentGateway` values already stored in the database still deserialize.
+
+**Acceptance criteria:**
+- `grep -rn "410" src/Api/Controllers` returns nothing (Option A) or only flag-gated 404s (Option B).
+- No endpoint can create a `PendingVerification` order.
+- The test suite has no test that depends on a deleted handler.
+- `dotnet test` passes with the same or fewer tests, and the ones removed are listed in the report.
+
+**Depends on:** P0-7, P0-8 (they touch the same files).
+
+---
+
+### P1-8 Exception mapping sends the wrong signals
+
+**Why:** `InvalidOperationException` is mapped to 409 (`ExceptionHandlingMiddleware.cs:170-175`) and `DbUpdateException` to 409 for every constraint failure. `InvalidOperationException` is what `PayPalPaymentGateway` throws on a PayPal auth failure (`PayPalPaymentGateway.cs:60`), so an upstream outage is reported to the client as a conflict. Clients and monitoring will misread it.
+
+**Where:** `src/Api/Middleware/ExceptionHandlingMiddleware.cs:97-207`.
+
+**Change:**
+1. Map `InvalidOperationException` to 500 by default. If a specific handler wants a 409, throw a dedicated exception type (`ConflictException`) and map that.
+2. Map `DbUpdateException` to 409 only when the inner exception indicates a unique or foreign key violation on a known index; otherwise 500.
+3. Keep the 400 mapping for `ArgumentException`/`FormatException`/`JsonException`, and keep 499 for client cancellation.
+4. Add a correlation id to the response body and to the log entry (the trace id is already there; make sure it is also returned as a header, `X-Trace-Id`).
+
+**Acceptance criteria:**
+- A PayPal auth failure returns 500 with a ProblemDetails body and no stack trace.
+- A duplicate key violation on `GatewayEventId` returns 409 (or 200 in the webhook path per P0-9).
+- Every error response carries `X-Trace-Id` and the same id appears in the log line.
+- Tests for the three mappings.
+
+**Depends on:** nothing.
+
+---
+
+### P1-9 Health checks cover only the database
+
+**Why:** `/health` checks four `CanConnectAsync` calls and nothing else (`src/Api/Health/DatabaseHealthCheck.cs`, `Program.cs:150-151`). If the storage folder is unwritable, Hangfire is down, or the cache is unreachable, the site still reports healthy. The deploy job uses `/health` as its only smoke test (`ci-cd.yml:189-200`), so a broken deploy can pass.
+
+**Where:** `src/Api/Health/`, `Program.cs:150-151,291`, `.github/workflows/ci-cd.yml:189-200`.
+
+**Change:**
+1. Split into `/health/live` (process up, no dependencies) and `/health/ready` (dependencies). Keep `/health` as an alias of `/health/ready` for the existing deploy step.
+2. Add checks: storage writability (write and delete a temp file under `FileStorage:BasePath`), Hangfire storage connectivity, and the distributed cache.
+3. Tag them so readiness can exclude slow checks if needed.
+4. Update the deploy smoke test to hit `/health/ready` **and** two real endpoints: `GET /api/courses` (public read) and a `POST /api/auth/login` with a known-bad password that must return 401 (proves the auth pipeline and the database both work).
+
+**Acceptance criteria:**
+- `/health/ready` returns 503 when the storage path is not writable.
+- `/health/live` still returns 200 in that case.
+- The deploy job fails when `/health/ready` is unhealthy.
+- Response bodies are minimal (status plus failing check name, no internal details).
+
+**Depends on:** nothing.
+
+---
+
+### P1-10 Cache: document the single-instance assumption or move to Redis
+
+**Why:** `services.AddDistributedMemoryCache()` (`DependencyInjection.cs:111`) is a distributed-cache *interface* over a per-process store. On one instance it works. The moment a second instance exists (scale-out, a blue/green deploy, a warm standby), each instance has its own cache and course pages can show different prices or stale course state. Two smaller issues: `GetOrSetAsync` never caches `null` results and cannot distinguish "not cached" from "cached null" (`DistributedCacheService.cs:60-79`), and cache keys have no version or tenant prefix, so a deploy that changes a DTO shape serves deserialization failures from the old entries.
+
+**Where:** `src/Infrastructure/DependencyInjection.cs:110-112`, `src/Infrastructure/Caching/DistributedCacheService.cs`, cache users in `src/Application/Catalog/Queries/*` and `Commands/UpdateCourse`, `Commands/ArchiveCourse`.
+
+**Change:**
+1. If the site stays on one instance for now (likely on shared hosting): keep the in-memory cache, add a startup log line stating the cache is per-instance, and add `README.md` note: "before scaling to more than one instance, switch to Redis". This is a legitimate choice; make it explicit rather than accidental.
+2. If you switch to Redis: `AddStackExchangeRedisCache` with `Cache:RedisConnection` from configuration, and keep `DistributedCacheService` unchanged (it already degrades gracefully).
+3. Fix `GetOrSetAsync`: cache a wrapper that can represent `null`, or use a sentinel value, so a missing entity is not re-queried on every request.
+4. Prefix every key with a version constant, for example `v1:catalog:course:{slug}`, and bump it when a cached DTO changes.
+5. Verify that every write path invalidates what it changes (`UpdateCourse`, `ArchiveCourse`, and any admin action that edits categories or software tags).
+
+**Acceptance criteria:**
+- The chosen option is documented in `README.md` and logged at startup.
+- A missing entity is not re-queried on every request (test with a counting fake).
+- Changing a course invalidates the cached course page (test).
+- Keys are versioned and visible in logs at Debug level.
+
+**Depends on:** nothing.
+
+---
+
+### P1-11 CI/CD: staging, backup, rollback, and real smoke tests
+
+**Why:** The pipeline builds, tests, publishes, writes production config, deploys with msdeploy and checks `/health` (`ci-cd.yml`). It has no staging environment, no database backup before migration, no rollback path, no secret scan, and no test that touches a real endpoint. `EgpToUsdRate = 50.0` is hardcoded in the deploy step (`ci-cd.yml:134`), so a currency change needs a code change and a redeploy, and the value silently disagrees with `appsettings.json:65`.
+
+**Where:** `.github/workflows/ci-cd.yml`.
+
+**Change:**
+1. Add a `staging` environment (or a second site slot on the same host) deployed on every push to `main`, and gate production on a manual approval.
+2. Back up the production database before migrations, as described in P0-6.
+3. Add a rollback step: keep the previous publish artifact, and on smoke-test failure redeploy the previous artifact and say so in the run summary.
+4. Add gitleaks (P0-2) and `dotnet format --verify-no-changes` (or at least warnings-as-errors for the projects you touched).
+5. Move `EgpToUsdRate` to a GitHub secret with a documented default, and fail the deploy if the rate is missing in Production. Add a comment that this is a static conversion rate and that a real FX source is a later improvement.
+6. Add `PAYPAL_WEBHOOK_ID` (P0-4) and any other new required secret to the required-secrets check (`ci-cd.yml:89-102`).
+7. Smoke test after deploy: `/health/ready`, `GET /api/courses`, an unauthenticated `GET /api/orders` that must return 401, and a `GET /swagger` that must return 404 in Production (proves P1-2).
+
+**Acceptance criteria:**
+- A push to `main` deploys to staging automatically and to production only after approval.
+- A failing smoke test leaves the previous build running.
+- The run summary lists the deployed commit and the smoke-test results.
+- No hardcoded currency rate remains in the workflow.
+
+**Depends on:** P0-2, P0-4, P0-6, P1-2, P1-9.
+
+---
+
+### P1-12 Money tests need a real database
+
+**Why:** All tests use the EF Core InMemory provider (`src/Tests/*`, 37 usages). InMemory does not enforce unique indexes, does not run transactions, and does not behave like SQL Server on concurrency. The three most important behaviors in this system (single-commit checkout, webhook dedup under a unique index, coupon row-version conflicts) cannot be tested with it. That is why the shared-transaction code has `if (paymentsDb.Database.IsRelational())` fallbacks: the tests take the fallback path.
+
+**Where:** `src/Tests/*.cs`, `src/Tests/Tests.csproj:12`.
+
+**Change:**
+1. Add a SQL Server-backed test fixture for payment tests: Testcontainers (`mssql/server`) locally and in CI, or LocalDB on the Windows runner. Keep InMemory for pure unit tests of handlers that do not touch transactions.
+2. Move these tests to the real provider: checkout single commit, PayPal create-order failure leaves nothing behind, webhook duplicate delivery, capture idempotency, coupon concurrency, enrollment unique index, reconciliation job.
+3. Keep the `IsRelational()` fallbacks in production code for now (P2-1 removes them), but make sure the tests exercise the relational branch.
+4. Make the CI `test` job able to run containers (it is `ubuntu-latest`, so Testcontainers works).
+
+**Acceptance criteria:**
+- At least the six tests above run against SQL Server in CI.
+- `dotnet test` fails if the relational branch is broken.
+- Test runtime stays under a reasonable bound (reuse one container per collection).
+
+**Depends on:** nothing, but do it before or alongside P0-7/P0-9 so those fixes are provable.
+
+---
+
+### P1-13 Extract enrollment granting into one service (SOLID)
+
+**Why:** The same block (check if enrolled, add `Enrollment`, increment `EnrolledStudentsCount`, clear the cart) is written four times: `CheckoutOrderCommand.GrantEnrollmentsAsync` (`CheckoutOrderCommand.cs:196-233`), `ProcessWebhookCommand` (`:128-165`), `ApproveManualPaymentCommandHandler` (`ManualPaymentCommands.cs:175-217`) and `CapturePayPalOrderCommandHandler` (`PayPalCommands.cs`, capture handler). Each copy has drifted: only one uses `ExecuteUpdateAsync`, only some clear the cart, the `Source` enum value differs between copies. That is a single-responsibility violation with real consequences: fixing a bug in one copy does not fix the others.
+
+**Where:** the four handlers above.
+
+**Change:**
+1. Add `IEnrollmentService` in `Application/Common/Interfaces` with one method: `Task<EnrollmentResult> GrantAsync(Order order, CancellationToken ct)`, implemented in `Application` (it needs `ILearningDbContext` and `ICatalogDbContext`, both already interfaces).
+2. It owns: the already-enrolled check, `Enrollment` creation, the atomic counter update (`ExecuteUpdateAsync` when relational), and cart clearing. It does not own transaction boundaries; the caller still decides.
+3. Replace all four copies with calls to it. Keep behavior identical, including the `Source` value per flow (pass it as a parameter).
+4. Delete the duplicate code. Do not leave a wrapper behind.
+
+**Acceptance criteria:**
+- Exactly one implementation of enrollment granting exists (`grep -rn "new Enrollment" src/Application` returns one place).
+- All existing payment tests pass unchanged.
+- Each caller still uses its own transaction boundary and the `Source` value it used before.
+
+**Depends on:** P0-7, P0-8, P1-7. Do this last among the payment items so you are refactoring final code, not code that is about to be deleted.
+
+---
+
+### P2 items (later, when there is a reason)
+
+**P2-1 Remove the shared-connection transaction hack with a proper unit of work or outbox.** The `SetDbConnection` + `UseTransaction` pattern in `ProcessWebhookCommand.cs:167-202`, the PayPal capture handler and `ApproveManualPaymentCommandHandler` works only because all four contexts point at the same database. It breaks silently the day one context moves to another database, and it mutates the `DbContext` connection, which is easy to get wrong. Replace with either (a) a single `DbContext` per module boundary plus an explicit `IUnitOfWork`, or (b) an outbox table written in the same transaction as the order, with a background publisher granting enrollments. Do this when you split databases or add a second service, not before.
+
+**P2-2 Stop denormalizing `EnrolledStudentsCount`.** Once enrollment volume grows, compute it from `Enrollments` (indexed count) or maintain it with a trigger/`ExecuteUpdate` only. The current column is a cache with no invalidation story.
+
+**P2-3 Search is a full table scan.** `GetPublishedCoursesQuery.cs:35` uses `c.Title.ToLower().Contains(...)` on three columns, which cannot use an index. Add normalized columns plus indexes, or SQL Server full-text search, when the catalog passes a few thousand courses.
+
+**P2-4 Move archives to object storage.** `LocalDiskFileStorage` writes to `App_Data/storage` on the IIS box. On a redeploy or a host migration those files can be lost, and they do not survive scale-out. Implement `S3FileStorage` (or R2/Blob) behind the existing `IFileStorage`, with presigned uploads for large archives and presigned downloads replacing the token endpoint. The interface already fits; this is a swap, not a redesign.
+
+**P2-5 Large-archive download experience.** `LearningController.DownloadFile` (`LearningController.cs:109-133`) returns `PhysicalFile` without `enableRangeProcessing: true`, and the token is deleted on first use (`DbDownloadTokenCache.ConsumeAsync`). A 400 MB archive over a flaky connection cannot resume and the token is already gone. Enable range processing and let the token live for its TTL with a download counter instead of single-use deletion, when archive sizes grow.
+
+**P2-6 Run Hangfire in its own process.** `AddHangfireServer()` runs inside the web app (`Program.cs:148`), so background jobs compete with API requests for the same worker pool and the same IIS process (which can be recycled mid-job). Move to a separate worker when job volume or archive processing grows.
+
+**P2-7 Video delivery.** Out of scope now: courses ship as `.zip`/`.rar`. When videos arrive, the pieces are: HLS transcoding outside the app, object storage plus a CDN, short-lived signed URLs, and a separate upload path that never passes video bytes through the API. Do not build any of this yet.
+
+**P2-8 Structured logging sink and PII redaction.** Serilog currently writes to console and rolling files inside the app directory (`Program.cs:59-75`). Add a sink (Seq, App Insights, or a hosted log service) when you need to search logs across instances, and add a redaction policy for emails, tokens and phone numbers in log messages. Also review the request logging enrichment (`Program.cs:252-259`), which records user id and client IP on every request: keep it, but make sure retention and access match your privacy obligations.
+
+---
+
+## 4. Order of work
+
+Do them in this sequence. Each line can be one commit.
+
+1. **P0-1** artifacts out of git (10 minutes, unblocks everything else cleanly)
+2. **P0-2** secret hygiene in the tree, then hand the rotation list to the owner
+3. **P0-3** seeding gated
+4. **P0-5** IIS upload limits (independent, do it early because it blocks testing the archive flow)
+5. **P0-6** migrations out of startup
+6. **P0-9** webhook idempotency under concurrency
+7. **P0-7** checkout single commit
+8. **P0-8** counter updates
+9. **P0-4** PayPal webhook id wired through deploy
+10. **P1-12** real-database tests for the money paths (right after the payment fixes, so they are proven)
+11. **P1-1** rate limiting partitions
+12. **P1-2** Swagger and dashboard
+13. **P1-3** transport and header hardening
+14. **P1-4** upload validation and quotas
+15. **P1-5** certificate job paging
+16. **P1-6** order lifecycle and reconciliation
+17. **P1-8** exception mapping
+18. **P1-9** health checks
+19. **P1-10** cache decision
+20. **P1-7** remove or gate the manual payment path
+21. **P1-13** enrollment service extraction
+22. **P1-11** CI/CD hardening (last, because it should test everything above)
+
+Dependency notes:
+- P1-13 must come after P0-7, P0-8 and P1-7, otherwise you refactor code that is about to be deleted.
+- P0-4 depends on P0-7 and P0-9 for the guarantees its reconciliation job relies on.
+- P1-11 touches the workflow, so run it after P0-4 and P1-2 exist (it adds checks for them).
+- Everything else is independent and can be parallelized by file.
+
+---
+
+## 5. Already done: verify, do not redo
+
+These were on an earlier fix list and are now correct in `0633f45`. Confirm each with the command given, then move on. Do not rewrite them.
+
+| Item | Where | Check |
+| --- | --- | --- |
+| Unique index on `Payments.GatewayEventId`, filtered on nulls | `PaymentsDbContext.cs:66` | `grep -n "GatewayEventId" src/Infrastructure/Persistence/PaymentsDbContext.cs` |
+| Unique index on `Enrollments (StudentId, CourseId)` | `LearningDbContext.cs:31` | `grep -n "StudentId, x.CourseId" src/Infrastructure/Persistence/LearningDbContext.cs` |
+| Course assets and scenes stored outside `wwwroot` | `UploadsController.cs:86-99,133-144` | no write to `wwwroot` in the asset/scene actions |
+| Receipt images no longer served from public `wwwroot`; admin-only `receipt-file` endpoint reads `App_Data/receipts` | `OrdersController.cs:133-160` | endpoint requires `Admin` role |
+| Legacy migration hack removed | `DependencyInjection.cs:147-191` | no `MarkLegacyInitialMigrationsAsApplied` anywhere |
+| Mock payment gateway is Development only | `DependencyInjection.cs:71-80` | production registers a fail-closed gateway |
+| Post-deploy health smoke test exists | `ci-cd.yml:189-200` | step present (P1-9 makes it stronger) |
+| JWT fail-fast on missing or placeholder secret | `Program.cs:125-130` | present |
+| CORS never uses `*` with credentials | `Program.cs:171-207` | present |
+| Server-side re-pricing at checkout | `CheckoutOrderCommand.cs:69-90`, `PayPalCommands.cs:98-104` | present |
+| Exception middleware hides stack traces outside Development | `ExceptionHandlingMiddleware.cs:78-86` | present |
+
+If any of these turns out to be wrong when you look, say so in your report with the file and line. Do not silently "fix" something that is already correct.
+
+---
+
+## 6. Report format when you finish
+
+Return a single table, then the build and test output, then open decisions.
+
+| Item | Status | Files changed | Notes |
+| --- | --- | --- | --- |
+| P0-1 | Done / Partial / Not done | | |
+
+Rules for the report:
+- Status must be honest. Partial means part of the acceptance criteria is not met; say which.
+- For every item, quote the command you used to verify the acceptance criteria and its result (`dotnet test` filter name, `curl` output, `git ls-files` output).
+- List anything you changed that was not in this document. There should be nothing.
+- List the owner actions you cannot perform: credential rotation, PayPal webhook registration, GitHub secret creation, IIS setting on the host.
+- End with the `dotnet build` and `dotnet test` summary lines (passed/failed counts).
+
+---
+
+## 7. Review checklist for the human reviewer
+
+Use this after the AI reports done. Each row is something to look at in the diff, not just to trust.
+
+| Item | What to check in the diff | Red flag |
+| --- | --- | --- |
+| P0-1 | `git ls-files` has no logs or `.user` files; CI has the guard | A log file still tracked, or the guard only checks the working tree |
+| P0-2 | No real values in `appsettings*.json`; gitleaks in CI; a rotation list in the report | A "secret" that is a real key, or rotation listed as "done" without the owner confirming |
+| P0-3 | Seeding is flag-gated; no hardcoded passwords; production path creates admin from config | Production still seeds three demo users |
+| P0-4 | `PAYPAL_WEBHOOK_ID` in the workflow env and in the generated settings; deploy fails without it | Webhook id present in code but not in the deploy job |
+| P0-5 | `web.config` has `requestLimits`; README documents it; a real 150 MB upload was tested | Only the C# attribute changed |
+| P0-6 | Migrations run in the pipeline; startup migration is flag-gated; backup step exists | Startup still migrates unconditionally in Production |
+| P0-7 | One `SaveChanges` for order + payment + cart + coupon; PayPal failure leaves nothing | Order saved before the PayPal call with no cleanup |
+| P0-8 | `ExecuteUpdateAsync` everywhere; no `++` on the counter | A `ToListAsync` then loop |
+| P0-9 | Unique violation caught and turned into success; no blanket catch | `catch (Exception)` around the commit |
+| P1-1 | Partitioned limiter keyed by IP; forwarded headers handled; policies on the right actions | Still `AddFixedWindowLimiter` with a single instance |
+| P1-2 | Swagger inside `IsDevelopment()`; dashboard behind a flag | Swagger still unconditional |
+| P1-3 | HSTS, CSP, no `http://` origin, `AllowedHosts` from config | `http://` origin still allowed with credentials |
+| P1-4 | Magic-byte checks, archive entry limits, path traversal rejection, scanner hook, quotas, role check on images | Extension-only validation still there |
+| P1-5 | Keyset paging; a 450-enrollment test | `Skip(skip)` still present |
+| P1-6 | Configurable windows; status regression blocked; reconciliation job exists and is idempotent | Hardcoded 30 minutes; no reconciliation |
+| P1-7 | One option chosen and stated; no orphan 410 routes; tests updated | Both paths half-alive |
+| P1-8 | 500 for `InvalidOperationException`; 409 only for real conflicts; trace id header | Same mapping as before |
+| P1-9 | `/health/live` vs `/health/ready`; storage and Hangfire checks; deploy uses readiness | Only the database check |
+| P1-10 | The choice is documented; keys versioned; null caching fixed | Silent in-memory cache with no note |
+| P1-11 | Staging, approval gate, backup, rollback, smoke tests, no hardcoded rate | Only `/health` checked |
+| P1-12 | Tests run against SQL Server; relational branch exercised | Tests still all InMemory |
+| P1-13 | One enrollment service; four callers use it; behavior unchanged | A fifth copy, or a wrapper around the old copies |
+
+Also check, outside the diff:
+- A fresh clone builds and tests green.
+- The deployed staging site: `/swagger` is 404, `/health/ready` is healthy, a login attempt with a wrong password returns 401, and a 150 MB archive upload succeeds.
+- The git history no longer has new secrets (gitleaks on the full history).
+
+---
+
+## 8. Decisions only the owner can make
+
+These block or shape items above. Get an answer before starting the affected item; do not guess.
+
+1. **Manual InstaPay transfers:** gone for good, or coming back after launch? Decides P1-7 (delete vs flag-gate).
+2. **One server or several?** Decides P1-10 (in-memory cache is fine on one instance; Redis needed for more).
+3. **Git history:** purge it with `git filter-repo` (rewrites every commit hash, breaks forks and open PRs) or leave it and rely on rotation? Rotation is mandatory either way.
+4. **Staging:** is there a second site or slot on the host, or does staging have to be a local/CI environment only? Shapes P1-11.
+5. **Archive limits:** what is the largest realistic course archive, and is a per-instructor storage quota acceptable? Shapes P0-5 and P1-4 numbers.

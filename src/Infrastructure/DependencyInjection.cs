@@ -190,12 +190,29 @@ public static class DependencyInjection
         }
     }
 
-    public static async Task SeedDatabaseAsync(IServiceProvider serviceProvider)
+    public static async Task SeedDatabaseAsync(
+        IServiceProvider serviceProvider,
+        IConfiguration? configuration = null,
+        IHostEnvironment? environment = null,
+        bool applyMigrations = true,
+        bool seedReferenceData = true)
     {
-        await ApplyMigrationsAsync(serviceProvider);
+        if (applyMigrations)
+        {
+            await ApplyMigrationsAsync(serviceProvider);
+        }
 
+        if (seedReferenceData)
+        {
+            await SeedReferenceDataAsync(serviceProvider);
+        }
+
+        await SeedUsersAsync(serviceProvider, configuration, environment);
+    }
+
+    public static async Task SeedReferenceDataAsync(IServiceProvider serviceProvider)
+    {
         using var scope = serviceProvider.CreateScope();
-        var identityContext = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
         var catalogContext = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
 
         if (!await catalogContext.Categories.AnyAsync())
@@ -221,6 +238,7 @@ public static class DependencyInjection
             );
             await catalogContext.SaveChangesAsync();
         }
+
         var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
         foreach (var role in Roles.All)
         {
@@ -233,32 +251,87 @@ public static class DependencyInjection
                 });
             }
         }
+    }
 
+    public static async Task SeedUsersAsync(
+        IServiceProvider serviceProvider,
+        IConfiguration? configuration = null,
+        IHostEnvironment? environment = null)
+    {
+        using var scope = serviceProvider.CreateScope();
         var userManager = scope.ServiceProvider.GetRequiredService<UserManager<User>>();
+        var logger = scope.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("UserSeeder");
 
-        await EnsureUserAsync(
-            userManager,
-            email: "admin@3dplatform.com",
-            password: "Admin@123456",
-            fullName: "Platform Administrator",
-            role: Roles.Admin,
-            bio: "Head Administrator of the 3D Learning Platform");
+        var isProduction = environment?.IsProduction() ?? false;
+        var enableDemoUsers = configuration?.GetValue<bool>("Seed:EnableDemoUsers") ?? false;
 
-        await EnsureUserAsync(
-            userManager,
-            email: "instructor@3dplatform.com",
-            password: "Instructor@123456",
-            fullName: "Platform Instructor",
-            role: Roles.Instructor,
-            bio: "Senior 3D Artist & Architectural Visualization Instructor");
+        if (!isProduction && enableDemoUsers)
+        {
+            var demoAdminPass = configuration?["Seed:DemoAdminPassword"];
+            var demoInstPass = configuration?["Seed:DemoInstructorPassword"];
+            var demoStudentPass = configuration?["Seed:DemoStudentPassword"];
 
-        await EnsureUserAsync(
-            userManager,
-            email: "student@3dplatform.com",
-            password: "Student@123456",
-            fullName: "Platform Student",
-            role: Roles.Student,
-            bio: null);
+            if (!string.IsNullOrWhiteSpace(demoAdminPass))
+            {
+                await EnsureUserAsync(
+                    userManager,
+                    email: configuration?["Seed:DemoAdminEmail"] ?? "admin@3dplatform.com",
+                    password: demoAdminPass,
+                    fullName: "Platform Administrator",
+                    role: Roles.Admin,
+                    bio: "Head Administrator of the 3D Learning Platform");
+            }
+
+            if (!string.IsNullOrWhiteSpace(demoInstPass))
+            {
+                await EnsureUserAsync(
+                    userManager,
+                    email: configuration?["Seed:DemoInstructorEmail"] ?? "instructor@3dplatform.com",
+                    password: demoInstPass,
+                    fullName: "Platform Instructor",
+                    role: Roles.Instructor,
+                    bio: "Senior 3D Artist & Architectural Visualization Instructor");
+            }
+
+            if (!string.IsNullOrWhiteSpace(demoStudentPass))
+            {
+                await EnsureUserAsync(
+                    userManager,
+                    email: configuration?["Seed:DemoStudentEmail"] ?? "student@3dplatform.com",
+                    password: demoStudentPass,
+                    fullName: "Platform Student",
+                    role: Roles.Student,
+                    bio: null);
+            }
+            return;
+        }
+
+        // Production / non-demo path: create initial admin from configuration if no admin exists yet
+        var existingAdmins = await userManager.GetUsersInRoleAsync(Roles.Admin);
+        if (existingAdmins.Count > 0)
+        {
+            return;
+        }
+
+        var adminEmail = configuration?["Seed:AdminEmail"];
+        var adminPassword = configuration?["Seed:AdminPassword"];
+
+        if (!string.IsNullOrWhiteSpace(adminEmail) && !string.IsNullOrWhiteSpace(adminPassword))
+        {
+            await EnsureUserAsync(
+                userManager,
+                email: adminEmail,
+                password: adminPassword,
+                fullName: "Platform Administrator",
+                role: Roles.Admin,
+                bio: "Initial Platform Administrator");
+
+            logger?.LogInformation("Initial admin account created for {AdminEmail}. Please change the password on first login.", adminEmail);
+        }
+        else
+        {
+            logger?.LogWarning("No admin user exists and Seed:AdminEmail / Seed:AdminPassword are not configured. Skipping user seeding.");
+        }
     }
 
     private static async Task EnsureUserAsync(
