@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Configuration;
 using System.IO;
 
@@ -34,6 +35,7 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
     /// </summary>
     [HttpPost("image")]
     [Consumes("multipart/form-data")]
+    [EnableRateLimiting("UploadLimiter")]
     public async Task<IActionResult> UploadImage(IFormFile file, CancellationToken ct)
     {
         if (file == null || file.Length == 0)
@@ -71,6 +73,7 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
     [Authorize(Roles = "Instructor,Admin")]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(209715200)] // 200 MB
+    [EnableRateLimiting("UploadLimiter")]
     public async Task<IActionResult> UploadAsset(IFormFile file, CancellationToken ct)
     {
         if (file == null || file.Length == 0)
@@ -118,6 +121,7 @@ public class UploadsController(IWebHostEnvironment env, IConfiguration configura
     [Authorize(Roles = "Instructor,Admin")]
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(524288000)] // 500 MB
+    [EnableRateLimiting("UploadLimiter")]
     public async Task<IActionResult> UploadScene(IFormFile file, CancellationToken ct)
     {
         if (file == null || file.Length == 0)

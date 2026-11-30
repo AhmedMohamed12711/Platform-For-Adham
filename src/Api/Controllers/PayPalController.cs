@@ -2,6 +2,7 @@ using Application.Payments.Commands.PayPal;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using System.Security.Claims;
 
 namespace Api.Controllers;
@@ -21,6 +22,7 @@ public class PayPalController(ISender sender) : ControllerBase
     /// </summary>
     [HttpPost("create-order")]
     [Authorize]
+    [EnableRateLimiting("CheckoutLimiter")]
     public async Task<IActionResult> CreateOrder([FromBody] CreatePayPalOrderRequest? request, CancellationToken ct)
     {
         var command = new CreatePayPalOrderCommand(

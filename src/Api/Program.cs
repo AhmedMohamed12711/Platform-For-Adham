@@ -153,19 +153,50 @@ try
     builder.Services.AddRateLimiter(options =>
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-        options.AddFixedWindowLimiter("OtpLimiter", opt =>
-        {
-            opt.Window = TimeSpan.FromMinutes(1);
-            opt.PermitLimit = 3;
-            opt.QueueLimit = 0;
-        });
-        // Protect auth endpoints from brute-force attacks
-        options.AddFixedWindowLimiter("AuthLimiter", opt =>
-        {
-            opt.Window = TimeSpan.FromMinutes(1);
-            opt.PermitLimit = 10;
-            opt.QueueLimit = 0;
-        });
+
+        // Per-IP OTP limiter — 3 OTPs per minute per IP
+        options.AddPolicy("OtpLimiter", httpContext =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    Window = TimeSpan.FromMinutes(1),
+                    PermitLimit = 3,
+                    QueueLimit = 0
+                }));
+
+        // Per-IP Auth limiter — 10 attempts per minute per IP
+        options.AddPolicy("AuthLimiter", httpContext =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    Window = TimeSpan.FromMinutes(1),
+                    PermitLimit = 10,
+                    QueueLimit = 0
+                }));
+
+        // Per-IP Checkout limiter — 5 checkout attempts per minute per IP
+        options.AddPolicy("CheckoutLimiter", httpContext =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    Window = TimeSpan.FromMinutes(1),
+                    PermitLimit = 5,
+                    QueueLimit = 0
+                }));
+
+        // Per-IP Upload limiter — 10 uploads per minute per IP
+        options.AddPolicy("UploadLimiter", httpContext =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    Window = TimeSpan.FromMinutes(1),
+                    PermitLimit = 10,
+                    QueueLimit = 0
+                }));
     });
 
     builder.Services.AddCors(options =>
@@ -254,6 +285,14 @@ try
         "*/15 * * * *");
 
     app.UseMiddleware<ExceptionHandlingMiddleware>();
+
+    // Forward X-Forwarded-For / X-Forwarded-Proto from IIS reverse proxy
+    // so that RemoteIpAddress in rate limiting reflects the real client IP.
+    app.UseForwardedHeaders(new ForwardedHeadersOptions
+    {
+        ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor
+                         | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto
+    });
 
     // Security headers for production hardening
     app.Use(async (context, next) =>
