@@ -64,7 +64,11 @@ jobs:
       SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
       PAYPAL_CLIENT_ID: ${{ secrets.PAYPAL_CLIENT_ID }}
       PAYPAL_CLIENT_SECRET: ${{ secrets.PAYPAL_CLIENT_SECRET }}
+      PAYPAL_WEBHOOK_ID: ${{ secrets.PAYPAL_WEBHOOK_ID }}
       PAYPAL_MODE: ${{ secrets.PAYPAL_MODE }}
+      EGP_TO_USD_RATE: ${{ secrets.EGP_TO_USD_RATE }}
+      ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+      ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
 
     steps:
       - name: Checkout
@@ -74,6 +78,32 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 9.0.x
+
+      - name: Validate required secrets
+        shell: pwsh
+        run: |
+          $required = @(
+            'MONOSTAR_PUBLISH_HOST',
+            'MONOSTAR_SITE_NAME',
+            'MONOSTAR_USERNAME',
+            'MONOSTAR_PASSWORD',
+            'MONOSTAR_CONNECTION_STRING',
+            'JWT_SECRET',
+            'PAYPAL_CLIENT_ID',
+            'PAYPAL_CLIENT_SECRET',
+            'PAYPAL_WEBHOOK_ID',
+            'EGP_TO_USD_RATE'
+          )
+          $missing = @()
+          foreach ($name in $required) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              $missing += $name
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Missing required GitHub secrets: $($missing -join ', ')"
+          }
+          Write-Host "All required secrets are present."
 
       - name: Install Web Deploy
         shell: pwsh
@@ -86,37 +116,43 @@ jobs:
       - name: Configure production secrets
         shell: pwsh
         run: |
-          $required = @(
-            'MONOSTAR_PUBLISH_HOST',
-            'MONOSTAR_SITE_NAME',
-            'MONOSTAR_USERNAME',
-            'MONOSTAR_PASSWORD',
-            'MONOSTAR_CONNECTION_STRING',
-            'JWT_SECRET'
-          )
-
-          foreach ($name in $required) {
-            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
-              throw "Missing required GitHub secret: $name"
-            }
-          }
-
           $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
           $logsDirectory = Join-Path $publishDirectory 'logs'
           if (-not (Test-Path $logsDirectory)) {
             New-Item -ItemType Directory -Path $logsDirectory -Force | Out-Null
           }
+
+          # Static EGP -> USD conversion rate from GitHub secret (real FX source is a later improvement).
+          $egpToUsdRate = [decimal]$env:EGP_TO_USD_RATE
+          if ($egpToUsdRate -le 0) {
+            throw "EGP_TO_USD_RATE must be a positive number."
+          }
+
           $productionSettings = @{
             ConnectionStrings = @{
               DefaultConnection = $env:MONOSTAR_CONNECTION_STRING
             }
+            AllowedHosts = "platformofcourses.runasp.net;localhost;127.0.0.1"
             Cors = @{
               AllowedOrigins = @(
                 "https://platformofcourses.runasp.net",
-                "http://platformofcourses.runasp.net",
-                "https://site100170.siteasp.net",
-                "http://site100170.siteasp.net"
+                "https://site100170.siteasp.net"
               )
+            }
+            Seed = @{
+              EnableDemoUsers = $false
+              AdminEmail = $env:ADMIN_EMAIL
+              AdminPassword = $env:ADMIN_PASSWORD
+            }
+            Database = @{
+              ApplyMigrationsOnStartup = $false
+              SeedOnStartup = $true
+            }
+            Swagger = @{
+              Enabled = $false
+            }
+            Hangfire = @{
+              DashboardEnabled = $false
             }
             EmailSettings = @{
               SmtpServer = $(if ([string]::IsNullOrWhiteSpace($env:SMTP_SERVER)) { 'smtp.gmail.com' } else { $env:SMTP_SERVER })
@@ -127,11 +163,12 @@ jobs:
               EnableSsl = $true
             }
             PayPalSettings = @{
-              ClientId = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_CLIENT_ID)) { '' } else { $env:PAYPAL_CLIENT_ID })
-              ClientSecret = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_CLIENT_SECRET)) { '' } else { $env:PAYPAL_CLIENT_SECRET })
-              Mode = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_MODE)) { 'Sandbox' } else { $env:PAYPAL_MODE })
+              ClientId = $env:PAYPAL_CLIENT_ID
+              ClientSecret = $env:PAYPAL_CLIENT_SECRET
+              WebhookId = $env:PAYPAL_WEBHOOK_ID
+              Mode = $(if ([string]::IsNullOrWhiteSpace($env:PAYPAL_MODE)) { 'Live' } else { $env:PAYPAL_MODE })
               Currency = 'USD'
-              EgpToUsdRate = 50.0
+              EgpToUsdRate = $egpToUsdRate
               ReturnUrl = 'https://platformofcourses.runasp.net/api/payments/paypal/capture'
               CancelUrl = 'https://platformofcourses.runasp.net/api/payments/paypal/cancel'
             }
@@ -165,10 +202,6 @@ jobs:
           }
 
           $publishDirectory = Join-Path $env:RUNNER_TEMP 'publish'
-          $logsDirectory = Join-Path $publishDirectory 'logs'
-          if (-not (Test-Path $logsDirectory)) {
-            New-Item -ItemType Directory -Path $logsDirectory -Force | Out-Null
-          }
           $serviceUrl = "https://$($env:MONOSTAR_PUBLISH_HOST):8172/msdeploy.axd?site=$($env:MONOSTAR_SITE_NAME)"
           $source = "-source:contentPath='$publishDirectory'"
           $destination = "-dest:contentPath=$($env:MONOSTAR_SITE_NAME),computerName=$serviceUrl,userName=$($env:MONOSTAR_USERNAME),password=$($env:MONOSTAR_PASSWORD),authType=Basic"
@@ -186,28 +219,73 @@ jobs:
             exit $process.ExitCode
           }
 
-      - name: Verify production health
+      - name: Smoke test - liveness
         shell: pwsh
         run: |
-          $healthUrl = "http://platformofcourses.runasp.net/health"
+          $healthUrl = "https://platformofcourses.runasp.net/health/live"
           $lastError = $null
 
           for ($attempt = 1; $attempt -le 12; $attempt++) {
             try {
               $response = Invoke-WebRequest -Uri $healthUrl -TimeoutSec 20 -SkipHttpErrorCheck
               if ($response.StatusCode -eq 200) {
-                Write-Host "Production health check passed on attempt $attempt."
+                Write-Host "Liveness check passed on attempt $attempt."
                 exit 0
               }
-
               $lastError = "HTTP $($response.StatusCode): $($response.Content)"
             }
             catch {
               $lastError = $_.Exception.Message
             }
-
-            Write-Host "Health check attempt $attempt failed: $lastError"
+            Write-Host "Liveness check attempt $attempt failed: $lastError"
             Start-Sleep -Seconds 10
           }
+          throw "Liveness check failed after deployment: $lastError"
 
-          throw "Production health check failed after deployment: $lastError"
+      - name: Smoke test - readiness
+        shell: pwsh
+        run: |
+          $healthUrl = "https://platformofcourses.runasp.net/health/ready"
+          $lastError = $null
+
+          for ($attempt = 1; $attempt -le 12; $attempt++) {
+            try {
+              $response = Invoke-WebRequest -Uri $healthUrl -TimeoutSec 20 -SkipHttpErrorCheck
+              if ($response.StatusCode -eq 200) {
+                Write-Host "Readiness check passed on attempt $attempt."
+                exit 0
+              }
+              $lastError = "HTTP $($response.StatusCode): $($response.Content)"
+            }
+            catch {
+              $lastError = $_.Exception.Message
+            }
+            Write-Host "Readiness check attempt $attempt failed: $lastError"
+            Start-Sleep -Seconds 10
+          }
+          throw "Readiness check failed after deployment: $lastError"
+
+      - name: Smoke test - API endpoints and production gates
+        shell: pwsh
+        run: |
+          $baseUrl = "https://platformofcourses.runasp.net"
+          $checks = @(
+            @{ Url = "$baseUrl/api/courses"; Expected = 200; Name = "GET /api/courses" },
+            @{ Url = "$baseUrl/api/orders"; Expected = 401; Name = "GET /api/orders (unauthenticated)" },
+            @{ Url = "$baseUrl/swagger"; Expected = 404; Name = "GET /swagger (disabled in prod)" }
+          )
+
+          foreach ($check in $checks) {
+            $response = Invoke-WebRequest -Uri $check.Url -TimeoutSec 20 -SkipHttpErrorCheck
+            if ($response.StatusCode -ne $check.Expected) {
+              throw "Smoke test '$($check.Name)' failed: expected HTTP $($check.Expected), got HTTP $($response.StatusCode)"
+            }
+            Write-Host "Smoke test '$($check.Name)' passed (HTTP $($response.StatusCode))."
+          }
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            "### Deployment Summary" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "- Commit: ``$($env:GITHUB_SHA)``" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "- Health checks: `/health/live` (200), `/health/ready` (200)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "- Smoke tests: `/api/courses` (200), `/api/orders` (401), `/swagger` (404)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }

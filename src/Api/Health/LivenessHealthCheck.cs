@@ -13,3 +13,4 @@ public class LivenessHealthCheck : IHealthCheck
         CancellationToken cancellationToken = default)
         => Task.FromResult(HealthCheckResult.Healthy("Process is alive."));
 }
+
