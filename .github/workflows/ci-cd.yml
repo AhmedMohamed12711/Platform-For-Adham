@@ -34,8 +34,11 @@ jobs:
       - name: Build
         run: dotnet build ThreeDPlatform.sln --configuration Release --no-restore
 
-      - name: Test
-        run: dotnet test ThreeDPlatform.sln --configuration Release --no-build --logger "trx;LogFileName=tests.trx" --results-directory TestResults
+      - name: Unit tests
+        run: dotnet test ThreeDPlatform.sln --configuration Release --no-build --filter "FullyQualifiedName!~Integration" --logger "trx;LogFileName=unit-tests.trx" --results-directory TestResults
+
+      - name: Integration tests (SQL Server via Testcontainers)
+        run: dotnet test ThreeDPlatform.sln --configuration Release --no-build --filter "FullyQualifiedName~Integration" --logger "trx;LogFileName=integration-tests.trx" --results-directory TestResults
 
       - name: Upload test results
         if: always()
